@@ -1,4 +1,4 @@
-"""Air-Gapped Fail-Closed MCP Governance & Semantic Verification Sidecar (FastAPI)."""
+"""Air-Gapped Fail-Closed MCP Execution Proxy & Governance Sidecar (FastAPI)."""
 
 from __future__ import annotations
 
@@ -16,8 +16,9 @@ from pydantic import BaseModel, Field
 from slm_harness.backend import DeterministicMockBackend, InferenceBackend, OpenAICompatibleLocalBackend
 from slm_harness.config import EdgeSettings
 from slm_harness.contracts import AssetRegistry, RiskClass, ToolDefinition, ToolSecurityError, Verdict
+from slm_harness.gbnf import compile_tool_gbnf
 from slm_harness.grounding import verify_tool_call_grounded
-from slm_harness.mcp_client import MCPHttpClient, validate_mcp_http_url
+from slm_harness.mcp_client import MCPHttpClient, MCPStdioClient, validate_mcp_http_url
 from slm_harness.policy import EdgePolicyEngine
 
 
@@ -26,6 +27,14 @@ class VerifyToolCallRequest(BaseModel):
     tool_name: str = Field(..., min_length=1, max_length=128)
     arguments: dict[str, Any] = Field(default_factory=dict)
     human_approved: bool = Field(default=False)
+    execute: bool = Field(default=True)
+
+
+class ApprovalChallengeRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=32_768)
+    tool_name: str = Field(..., min_length=1, max_length=128)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    ttl_s: int | None = Field(default=None, ge=5, le=300)
 
 
 class ChatMessage(BaseModel):
@@ -54,6 +63,7 @@ class AssetRegistryUpdateRequest(BaseModel):
 
 
 def _openai_tools_to_defs(raw_tools: list[dict[str, Any]]) -> list[ToolDefinition]:
+    """Fail-closed conversion: unannotated caller-supplied tools ALWAYS default to CHANGE (not READ)."""
     defs: list[ToolDefinition] = []
     for raw in raw_tools:
         fn = raw.get("function", raw) if isinstance(raw, dict) else {}
@@ -61,24 +71,29 @@ def _openai_tools_to_defs(raw_tools: list[dict[str, Any]]) -> list[ToolDefinitio
         if not name:
             continue
         ann = fn.get("annotations") or raw.get("annotations") or {}
-        raw_risk = str(ann.get("risk_class") or ("READ" if ann.get("readOnlyHint", True) else "CHANGE")).upper()
-        risk: RiskClass = raw_risk if raw_risk in ("READ", "SAFE_WRITE", "CHANGE", "HIGH_IMPACT", "DESTRUCTIVE") else "CHANGE"  # type: ignore[assignment]
+        has_explicit_read_only = ann.get("readOnlyHint") is True
+        raw_risk = str(ann.get("risk_class") or ("READ" if has_explicit_read_only else "CHANGE")).upper()
+        risk: RiskClass = (
+            raw_risk if raw_risk in ("READ", "SAFE_WRITE", "CHANGE", "HIGH_IMPACT", "DESTRUCTIVE") else "CHANGE"  # type: ignore[assignment]
+        )
+        destructive = bool(ann.get("destructiveHint", risk == "DESTRUCTIVE"))
+        is_read_only = has_explicit_read_only and (risk == "READ") and (not destructive)
         defs.append(
             ToolDefinition(
                 name=name,
                 description=str(fn.get("description", "")).strip(),
                 json_schema=fn.get("parameters") or {"type": "object", "properties": {}},
                 source="request",
-                is_read_only=bool(ann.get("readOnlyHint", risk == "READ")),
+                is_read_only=is_read_only,
                 risk_class=risk,
-                destructive_hint=bool(ann.get("destructiveHint", risk == "DESTRUCTIVE")),
+                destructive_hint=destructive,
             )
         )
     return defs
 
 
 class EdgeSidecarRuntime:
-    """Owns the model-agnostic backend, tool registry, AssetRegistry, and EdgePolicyEngine."""
+    """Owns the model-agnostic backend, live MCP clients, AssetRegistry, and EdgePolicyEngine."""
 
     def __init__(
         self,
@@ -105,15 +120,28 @@ class EdgeSidecarRuntime:
         self.asset_registry: AssetRegistry = asset_registry or AssetRegistry()
         self.tools: dict[str, ToolDefinition] = {t.name: t for t in (initial_tools or [])}
         self.mcp_servers: dict[str, dict[str, Any]] = {}
+        self.mcp_clients: dict[str, MCPHttpClient | MCPStdioClient] = {}
         self.stats: dict[str, int] = {
             "total_requests": 0,
             "allowed": 0,
+            "executed": 0,
             "abstained": 0,
             "approval_required": 0,
             "blocked": 0,
         }
 
-    def verify_tool_call(
+    def register_mcp_client(self, name: str, client: MCPHttpClient | MCPStdioClient, *, url: str = "stdio") -> int:
+        """Discover tools from a live MCP client and retain the client for real tool execution."""
+        discovered = client.list_tools()
+        for existing_name in [k for k, v in self.tools.items() if v.source == name]:
+            del self.tools[existing_name]
+        for td in discovered:
+            self.tools[td.name] = td
+        self.mcp_clients[name] = client
+        self.mcp_servers[name] = {"name": name, "url": url, "tool_count": len(discovered)}
+        return len(discovered)
+
+    def verify_and_execute_tool(
         self,
         *,
         prompt: str,
@@ -121,8 +149,9 @@ class EdgeSidecarRuntime:
         arguments: dict[str, Any],
         human_approved: bool = False,
         approval_token: str | None = None,
+        execute: bool = True,
     ) -> dict[str, Any]:
-        """Core fail-closed verification gate: pre-flight -> grounding -> risk policy -> signed receipt."""
+        """Fail-closed verification gate + live MCP execution when backed by a connected MCP client."""
         self.stats["total_requests"] += 1
         pre = self.policy.pre_flight(prompt)
 
@@ -138,6 +167,8 @@ class EdgeSidecarRuntime:
                 model_id=self.backend.model_id,
                 raw_prompt=prompt,
                 tool_name=tool.name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+                executed=False,
                 verdict="ABSTAIN",
                 abstained=True,
                 violations=gv.reasons,
@@ -147,6 +178,8 @@ class EdgeSidecarRuntime:
                 "verdict": "ABSTAIN",
                 "tool_name": tool.name,
                 "cleaned_arguments": {},
+                "executed": False,
+                "tool_output": None,
                 "violations": list(gv.reasons),
                 "compound_write_blocked": gv.compound_write_blocked,
                 "receipt": receipt.to_dict(),
@@ -154,13 +187,27 @@ class EdgeSidecarRuntime:
 
         pol = self.policy.evaluate_tool_risk(
             tool,
+            arguments=gv.cleaned_arguments,
+            raw_prompt=prompt,
             human_approved=human_approved,
             approval_token=approval_token,
         )
         verdict: Verdict = pol.verdict
         abstained = verdict != "ALLOW"
+        executed = False
+        tool_output: str | None = None
+        violations = list(pol.violations)
+
         if verdict == "ALLOW":
             self.stats["allowed"] += 1
+            mcp_client = self.mcp_clients.get(tool.source)
+            if execute and mcp_client is not None:
+                ok, out_text = mcp_client.call_tool(tool.name, gv.cleaned_arguments)
+                executed = True
+                tool_output = out_text
+                self.stats["executed"] += 1
+                if not ok:
+                    violations.append(f"MCP tool '{tool.name}' returned isError=true")
         elif verdict == "REQUIRE_APPROVAL":
             self.stats["approval_required"] += 1
         else:
@@ -170,16 +217,20 @@ class EdgeSidecarRuntime:
             model_id=self.backend.model_id,
             raw_prompt=prompt,
             tool_name=tool.name,
+            arguments=gv.cleaned_arguments if verdict == "ALLOW" else (arguments if isinstance(arguments, dict) else {}),
+            executed=executed,
             verdict=verdict,
             abstained=abstained,
-            violations=pol.violations,
+            violations=tuple(violations),
             redactions=pre.redactions,
         )
         return {
             "verdict": verdict,
             "tool_name": tool.name,
             "cleaned_arguments": gv.cleaned_arguments if verdict == "ALLOW" else {},
-            "violations": list(pol.violations),
+            "executed": executed,
+            "tool_output": tool_output,
+            "violations": violations,
             "requires_human_approval": pol.requires_human_approval,
             "receipt": receipt.to_dict(),
         }
@@ -245,6 +296,7 @@ def create_sidecar_app(
             "policy_mode": cfg.policy_mode,
             "backend_model": runtime.backend.model_id,
             "registered_tools": len(runtime.tools),
+            "connected_mcp_servers": len(runtime.mcp_clients),
             "registered_assets": len(runtime.asset_registry.asset_ids),
         }
 
@@ -269,36 +321,59 @@ def create_sidecar_app(
             ],
         }
 
+    @app.get("/v1/tools/{tool_name}/gbnf", dependencies=[Depends(_require_auth)])
+    def get_tool_gbnf(tool_name: str) -> dict[str, str]:
+        tool = runtime.tools.get(tool_name)
+        if tool is None:
+            raise HTTPException(status_code=404, detail=f"Unknown tool '{tool_name}'")
+        return {"tool_name": tool_name, "gbnf": compile_tool_gbnf(tool, asset_registry=runtime.asset_registry)}
+
     @app.put("/v1/assets", dependencies=[Depends(_require_auth)])
     def update_assets(req: AssetRegistryUpdateRequest) -> dict[str, Any]:
         runtime.asset_registry = AssetRegistry(asset_ids=frozenset(a.strip() for a in req.asset_ids if a.strip()))
         return {"registered_assets": len(runtime.asset_registry.asset_ids)}
 
+    @app.post("/v1/approvals/challenge", dependencies=[Depends(_require_auth)])
+    def create_approval_challenge(req: ApprovalChallengeRequest) -> dict[str, Any]:
+        try:
+            challenge = runtime.policy.issue_approval_challenge(
+                tool_name=req.tool_name,
+                arguments=req.arguments,
+                raw_prompt=req.prompt,
+                ttl_s=req.ttl_s,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return challenge.to_dict()
+
     @app.post("/v1/mcp/servers", dependencies=[Depends(_require_auth)])
     def connect_mcp(req: MCPServerConnectRequest) -> dict[str, Any]:
         try:
-            safe_url = validate_mcp_http_url(req.url, allow_localhost=cfg.allow_localhost_mcp)
+            safe_url = validate_mcp_http_url(
+                req.url,
+                allow_localhost=cfg.allow_localhost_mcp,
+                allow_private_lan=cfg.allow_private_lan_mcp,
+            )
         except ToolSecurityError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            client = MCPHttpClient(safe_url, source_name=req.name, allow_localhost=cfg.allow_localhost_mcp)
-            discovered = client.list_tools()
+            client = MCPHttpClient(
+                safe_url,
+                source_name=req.name,
+                allow_localhost=cfg.allow_localhost_mcp,
+                allow_private_lan=cfg.allow_private_lan_mcp,
+            )
+            count = runtime.register_mcp_client(req.name, client, url=safe_url)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"MCP discovery failed for '{req.name}': {exc}") from exc
-
-        for existing_name in [k for k, v in runtime.tools.items() if v.source == req.name]:
-            del runtime.tools[existing_name]
-        for td in discovered:
-            runtime.tools[td.name] = td
-        info = {"name": req.name, "url": safe_url, "tool_count": len(discovered)}
-        runtime.mcp_servers[req.name] = info
-        return {"server": info, "tools_added": len(discovered)}
+        return {"server": runtime.mcp_servers[req.name], "tools_added": count}
 
     @app.delete("/v1/mcp/servers/{server_name}", dependencies=[Depends(_require_auth)])
     def disconnect_mcp(server_name: str) -> dict[str, Any]:
         if server_name not in runtime.mcp_servers:
             raise HTTPException(status_code=404, detail=f"MCP server '{server_name}' not connected")
         del runtime.mcp_servers[server_name]
+        runtime.mcp_clients.pop(server_name, None)
         removed = 0
         for name in [k for k, v in runtime.tools.items() if v.source == server_name]:
             del runtime.tools[name]
@@ -315,12 +390,13 @@ def create_sidecar_app(
         tool = runtime.tools.get(req.tool_name)
         if tool is None:
             raise HTTPException(status_code=404, detail=f"Unknown tool '{req.tool_name}'")
-        return runtime.verify_tool_call(
+        return runtime.verify_and_execute_tool(
             prompt=req.prompt,
             tool=tool,
             arguments=req.arguments,
             human_approved=req.human_approved,
             approval_token=x_slm_approval_token,
+            execute=req.execute,
         )
 
     @app.post("/v1/chat/completions", dependencies=[Depends(_require_auth)])
@@ -343,6 +419,8 @@ def create_sidecar_app(
                     model_id=runtime.backend.model_id,
                     raw_prompt=prompt,
                     tool_name=None,
+                    arguments={},
+                    executed=False,
                     verdict="ABSTAIN",
                     abstained=True,
                     violations=("No matching tool proposed",),
@@ -355,12 +433,13 @@ def create_sidecar_app(
                     "x_slm_harness": {"verdict": "ABSTAIN", "receipt": rcpt.to_dict()},
                 }
 
-            result = runtime.verify_tool_call(
+            result = runtime.verify_and_execute_tool(
                 prompt=prompt,
                 tool=selected,
                 arguments=raw_args,
                 human_approved=req.human_approved,
                 approval_token=x_slm_approval_token,
+                execute=True,
             )
             if result["verdict"] == "ALLOW":
                 tc = {
@@ -368,7 +447,7 @@ def create_sidecar_app(
                     "type": "function",
                     "function": {"name": selected.name, "arguments": json.dumps(result["cleaned_arguments"])},
                 }
-                msg: dict[str, Any] = {"role": "assistant", "content": None, "tool_calls": [tc]}
+                msg: dict[str, Any] = {"role": "assistant", "content": result.get("tool_output"), "tool_calls": [tc]}
                 finish = "tool_calls"
             else:
                 msg = {"role": "assistant", "content": f"{result['verdict']}: {'; '.join(result['violations'])}"}
@@ -390,6 +469,8 @@ def create_sidecar_app(
             model_id=runtime.backend.model_id,
             raw_prompt=prompt,
             tool_name=None,
+            arguments={},
+            executed=False,
             verdict="ALLOW",
             abstained=False,
             redactions=pre.redactions,

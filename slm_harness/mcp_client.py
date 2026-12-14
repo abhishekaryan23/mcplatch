@@ -1,12 +1,13 @@
-"""Native Model Context Protocol (MCP) Client (Stdio & Streamable HTTP) with ECC SSRF Protection."""
+"""Native MCP Client (Stdio & Streamable HTTP) with DNS-Resolved & IPv4-Mapped IPv6 SSRF Guard."""
 
 from __future__ import annotations
 
 import ipaddress
 import json
 import re
+import socket
 import subprocess
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
 
 import httpx
@@ -21,10 +22,57 @@ _CLOUD_METADATA_HOSTS = frozenset({
     "metadata",
     "fd00:ec2::254",
 })
+_CLOUD_METADATA_IPS = frozenset({
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("fd00:ec2::254"),
+})
+
+ResolverFn = Callable[[str, int], list[str]]
 
 
-def validate_mcp_http_url(url: str, *, allow_localhost: bool = False) -> str:
-    """ECC SSRF Guard: enforce http/https and block cloud metadata / link-local / unauthorized private IPs."""
+def _default_dns_resolver(host: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ToolSecurityError(f"DNS resolution failed for MCP host '{host}': {exc}") from exc
+    ips = sorted({str(info[4][0]) for info in infos if info[4]})
+    if not ips:
+        raise ToolSecurityError(f"No IP addresses resolved for MCP host '{host}'")
+    return ips
+
+
+def _validate_resolved_ip(
+    raw_ip: str,
+    *,
+    allow_localhost: bool,
+    allow_private_lan: bool,
+) -> None:
+    ip = ipaddress.ip_address(raw_ip)
+    # Unwrap IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254 -> 169.254.169.254)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if ip in _CLOUD_METADATA_IPS:
+        raise ToolSecurityError(f"Blocked SSRF to cloud metadata IP: '{raw_ip}'")
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        raise ToolSecurityError(f"Blocked SSRF to restricted IP: '{raw_ip}'")
+    if ip.is_loopback:
+        if not allow_localhost:
+            raise ToolSecurityError(f"Blocked SSRF to loopback IP '{raw_ip}'")
+        return
+    if ip.is_private:
+        if not allow_private_lan:
+            raise ToolSecurityError(f"Blocked SSRF to private LAN IP '{raw_ip}'")
+
+
+def validate_mcp_http_url(
+    url: str,
+    *,
+    allow_localhost: bool = False,
+    allow_private_lan: bool = False,
+    resolver: ResolverFn | None = None,
+) -> str:
+    """Resolve DNS + unwrap IPv4-mapped IPv6 and reject metadata/link-local/unauthorized private IPs."""
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https"):
         raise ToolSecurityError(f"Unsupported MCP scheme '{parsed.scheme}'; only http/https allowed")
@@ -33,20 +81,28 @@ def validate_mcp_http_url(url: str, *, allow_localhost: bool = False) -> str:
         raise ToolSecurityError("MCP endpoint URL must contain a valid hostname")
     if host in _CLOUD_METADATA_HOSTS:
         raise ToolSecurityError(f"Blocked SSRF to cloud metadata host: '{host}'")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            raise ToolSecurityError(f"Blocked SSRF to restricted IP: '{host}'")
-        if (ip.is_loopback or ip.is_private) and not allow_localhost:
-            raise ToolSecurityError(f"Blocked SSRF to private/loopback IP '{host}'")
+        ipaddress.ip_address(host)
+        resolved_ips = [host]
     except ValueError:
         if host in ("localhost", "localhost.localdomain") and not allow_localhost:
             raise ToolSecurityError("Blocked SSRF to localhost")
+        resolve_fn = resolver or _default_dns_resolver
+        resolved_ips = resolve_fn(host, port)
+
+    for ip_str in resolved_ips:
+        _validate_resolved_ip(
+            ip_str,
+            allow_localhost=allow_localhost,
+            allow_private_lan=allow_private_lan,
+        )
     return url.strip()
 
 
 def parse_mcp_tool_definition(raw_tool: dict[str, Any], *, source: str = "mcp") -> ToolDefinition:
-    """Map an MCP `tools/list` entry and its annotations into a risk-annotated `ToolDefinition`."""
+    """Map an MCP `tools/list` entry into a risk-annotated `ToolDefinition` (default-deny CHANGE)."""
     name = str(raw_tool.get("name", "")).strip()
     description = str(raw_tool.get("description", "")).strip()
     schema = raw_tool.get("inputSchema") or {"type": "object", "properties": {}}
@@ -58,16 +114,21 @@ def parse_mcp_tool_definition(raw_tool: dict[str, Any], *, source: str = "mcp") 
     raw_risk = raw_tool.get("risk_class") or annotations.get("risk_class")
     if not raw_risk:
         match = _RISK_TAG_RE.search(description)
-        raw_risk = match.group(1) if match else ("DESTRUCTIVE" if destructive_hint else "READ")
+        if match:
+            raw_risk = match.group(1)
+        elif destructive_hint:
+            raw_risk = "DESTRUCTIVE"
+        elif read_only_hint is True:
+            raw_risk = "READ"
+        else:
+            # Fail-closed default: unannotated tools default to CHANGE, never READ
+            raw_risk = "CHANGE"
+
     risk_class: RiskClass = str(raw_risk).upper()  # type: ignore[assignment]
     if risk_class not in ("READ", "SAFE_WRITE", "CHANGE", "HIGH_IMPACT", "DESTRUCTIVE"):
         risk_class = "CHANGE"
 
-    if read_only_hint is not None:
-        is_read_only = bool(read_only_hint)
-    else:
-        is_read_only = (risk_class == "READ") and (not destructive_hint)
-
+    is_read_only = (read_only_hint is True and risk_class == "READ" and not destructive_hint)
     return ToolDefinition(
         name=name,
         description=description,
@@ -97,7 +158,7 @@ def sanitize_mcp_result(result: dict[str, Any], *, max_output_chars: int = 16_38
 
 
 class MCPHttpClient:
-    """Streamable HTTP MCP client with SSRF validation and redirect blocking."""
+    """Streamable HTTP MCP client with DNS-resolved SSRF validation and redirect blocking."""
 
     def __init__(
         self,
@@ -106,9 +167,16 @@ class MCPHttpClient:
         source_name: str = "mcp",
         timeout_s: float = 15.0,
         allow_localhost: bool = False,
+        allow_private_lan: bool = False,
+        resolver: ResolverFn | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
-        self.endpoint_url = validate_mcp_http_url(endpoint_url, allow_localhost=allow_localhost)
+        self.endpoint_url = validate_mcp_http_url(
+            endpoint_url,
+            allow_localhost=allow_localhost,
+            allow_private_lan=allow_private_lan,
+            resolver=resolver,
+        )
         self.source_name = source_name
         self.timeout_s = timeout_s
         self.headers = {"Content-Type": "application/json", **(headers or {})}
@@ -162,7 +230,14 @@ class MCPStdioClient:
             stderr=subprocess.PIPE,
             text=True,
         )
-        self._rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "slm-harness", "version": "3.0.0"}})
+        self._rpc(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "slm-harness", "version": "3.0.0"},
+            },
+        )
 
     def close(self) -> None:
         if self._proc is not None:

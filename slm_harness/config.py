@@ -46,11 +46,13 @@ class EdgeSettings:
     keyring: dict[str, str] = field(default_factory=dict)
     strict_signing: bool = False
     approval_secret: str | None = None
+    approval_ttl_s: int = 60
     api_key: str | None = None
     audit_log_path: Path = Path("data/audit_receipts.jsonl")
     rate_limit_rpm: int = 120
     max_prompt_chars: int = 32_768
-    allow_localhost_mcp: bool = True
+    allow_localhost_mcp: bool = False
+    allow_private_lan_mcp: bool = False
     backend_timeout_s: float = 30.0
     max_retries: int = 2
 
@@ -69,6 +71,8 @@ class EdgeSettings:
             raise ConfigurationError("rate_limit_rpm must be >= 0")
         if self.max_prompt_chars < 256:
             raise ConfigurationError("max_prompt_chars must be >= 256")
+        if self.approval_ttl_s <= 0:
+            raise ConfigurationError("approval_ttl_s must be > 0")
         if self.backend_timeout_s <= 0:
             raise ConfigurationError("backend_timeout_s must be > 0")
         return self
@@ -87,10 +91,12 @@ class EdgeSettings:
             keyring=_parse_keyring(os.environ.get("SLM_HARNESS_KEYRING")),
             strict_signing=resolved_strict,
             approval_secret=os.environ.get("SLM_HARNESS_APPROVAL_SECRET") or None,
+            approval_ttl_s=int(os.environ.get("SLM_APPROVAL_TTL_S", "60")),
             api_key=os.environ.get("SLM_HARNESS_API_KEY") or None,
             audit_log_path=Path(os.environ.get("SLM_AUDIT_LOG_PATH", "data/audit_receipts.jsonl")),
             rate_limit_rpm=int(os.environ.get("SLM_RATE_LIMIT_RPM", "120")),
             max_prompt_chars=int(os.environ.get("SLM_MAX_PROMPT_CHARS", "32768")),
-            allow_localhost_mcp=os.environ.get("SLM_ALLOW_LOCALHOST_MCP", "true").lower() in ("1", "true", "yes"),
+            allow_localhost_mcp=os.environ.get("SLM_ALLOW_LOCALHOST_MCP", "false").lower() in ("1", "true", "yes"),
+            allow_private_lan_mcp=os.environ.get("SLM_ALLOW_PRIVATE_LAN_MCP", "false").lower() in ("1", "true", "yes"),
         )
         return settings.validate()

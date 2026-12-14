@@ -31,14 +31,14 @@ class BackendError(HarnessError):
 
 @dataclass(frozen=True)
 class ToolDefinition:
-    """Risk-annotated MCP / OpenAI tool descriptor."""
+    """Risk-annotated MCP / OpenAI tool descriptor (fail-closed defaults)."""
 
     name: str
     description: str
     json_schema: dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
     source: str = "built-in"
-    is_read_only: bool = True
-    risk_class: RiskClass = "READ"
+    is_read_only: bool = False
+    risk_class: RiskClass = "CHANGE"
     destructive_hint: bool = False
     enum_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
@@ -60,18 +60,21 @@ class ToolDefinition:
 
 @dataclass(frozen=True)
 class AssetRegistry:
-    """Authoritative list of site/plant/fleet asset IDs for deterministic grounding."""
+    """O(1) authoritative registry of site/plant/fleet asset IDs for deterministic grounding."""
 
     asset_ids: frozenset[str] = field(default_factory=frozenset)
     case_sensitive: bool = False
+    _lowered: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_lowered", frozenset(a.lower() for a in self.asset_ids))
 
     def contains(self, value: str) -> bool:
         if not self.asset_ids:
             return True
         if self.case_sensitive:
             return value in self.asset_ids
-        lowered = value.lower()
-        return any(a.lower() == lowered for a in self.asset_ids)
+        return value.lower() in self._lowered
 
 
 @dataclass(frozen=True)
@@ -96,15 +99,35 @@ class PolicyDecision:
 
 
 @dataclass(frozen=True)
-class AuditReceipt:
-    """Cryptographically signed, append-only WORM audit receipt."""
+class ApprovalChallenge:
+    """Single-use, short-TTL, action-bound cryptographic approval challenge."""
 
+    challenge_id: str
+    nonce: str
+    expires_at: float
+    tool_name: str
+    arguments_sha256: str
+    prompt_sha256: str
+    token: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AuditReceipt:
+    """Hash-chained, HMAC-SHA256 signed audit receipt recording exact arguments & execution."""
+
+    seq: int
+    prev_hash: str
     receipt_id: str
     timestamp_utc: str
     policy_mode: str
     model_id: str
     prompt_sha256: str
     tool_name: str | None
+    arguments_sha256: str
+    executed: bool
     verdict: Verdict
     abstained: bool
     violations: tuple[str, ...]

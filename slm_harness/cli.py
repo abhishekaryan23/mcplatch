@@ -50,18 +50,12 @@ def _cmd_verify_ledger(args: argparse.Namespace) -> int:
     if not ledger.exists():
         print(f"Ledger not found: {ledger}", file=sys.stderr)
         return 1
-    total = 0
-    invalid = 0
-    for idx, line in enumerate(ledger.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        total += 1
-        rcpt = json.loads(line)
-        if not policy.verify_receipt(rcpt):
-            invalid += 1
-            print(f"INVALID signature at line {idx} ({rcpt.get('receipt_id')})", file=sys.stderr)
-    print(f"Verified {total - invalid}/{total} receipts.")
-    return 0 if invalid == 0 else 2
+    receipts = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ok, errors = policy.verify_ledger_chain(receipts)
+    for err in errors:
+        print(err, file=sys.stderr)
+    print(f"Hash-chain + HMAC verification: {'VALID' if ok else 'FAILED'} ({len(receipts)} receipts).")
+    return 0 if ok else 2
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -80,7 +74,7 @@ def main(argv: list[str] | None = None) -> None:
     p_seal.add_argument("--output", required=True)
     p_seal.set_defaults(func=_cmd_seal)
 
-    p_ver = sub.add_parser("verify-ledger", help="Verify every HMAC-SHA256 receipt in a WORM JSONL ledger")
+    p_ver = sub.add_parser("verify-ledger", help="Verify HMAC signatures AND hash-chain integrity of a JSONL ledger")
     p_ver.add_argument("--ledger", required=True)
     p_ver.set_defaults(func=_cmd_verify_ledger)
 

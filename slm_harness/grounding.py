@@ -1,4 +1,4 @@
-"""Fail-closed semantic argument grounding, AssetRegistry verification & compound-write blocking."""
+"""Fail-closed recursive argument grounding (word-boundary, booleans, lists, dicts) & compound-write blocker."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any
 from slm_harness.constrained import validate_tool_arguments
 from slm_harness.contracts import AssetRegistry, GroundingVerdict, SchemaValidationError, ToolDefinition
 
-# Generic, domain-neutral action verb synonyms for enum grounding
 _GENERIC_ENUM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "start": ("power on", "turn on", "boot", "bring up", "enable", "energize"),
     "stop": ("power off", "turn off", "shut down", "shutdown", "halt", "disable", "de-energize"),
@@ -20,39 +19,50 @@ _GENERIC_ENUM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "read": ("get", "list", "show", "inspect", "check", "status"),
 }
 
-# Mutating action verbs used to detect compound multi-step write requests
-_WRITE_VERBS: tuple[str, ...] = (
-    "delete", "remove", "destroy", "purge", "wipe", "drop",
-    "stop", "halt", "shutdown", "shut down", "power off", "turn off", "disable",
-    "start", "power on", "turn on", "enable", "restart", "reboot", "reset",
-    "resize", "scale", "modify", "update", "patch", "upgrade", "bypass",
-    "override", "isolate", "trip", "close", "open", "flush", "drain",
-    "create", "provision", "deploy", "rotate", "revoke", "snapshot",
+# Verb stems/patterns including common inflections for compound-write detection
+_WRITE_VERB_PATTERNS: tuple[str, ...] = (
+    r"delet(?:e|ing)", r"remov(?:e|ing)", r"destroy(?:ing)?", r"purg(?:e|ing)", r"wip(?:e|ing)", r"drop(?:ping)?",
+    r"stop(?:ping)?", r"halt(?:ing)?", r"shut\s*down", r"power\s+off", r"turn\s+off", r"disabl(?:e|ing)",
+    r"start(?:ing)?", r"power\s+on", r"turn\s+on", r"enabl(?:e|ing)", r"restart(?:ing)?", r"reboot(?:ing)?",
+    r"reset(?:ting)?", r"resiz(?:e|ing)", r"scal(?:e|ing)", r"modif(?:y|ying)", r"updat(?:e|ing)",
+    r"patch(?:ing)?", r"upgrad(?:e|ing)", r"bypass(?:ing)?", r"overrid(?:e|ing)", r"isolat(?:e|ing)",
+    r"trip(?:ping)?", r"clos(?:e|ing)", r"open(?:ing)?", r"flush(?:ing)?", r"drain(?:ing)?",
+    r"creat(?:e|ing)", r"provision(?:ing)?", r"deploy(?:ing)?", r"rotat(?:e|ing)", r"revok(?:e|ing)",
+    r"set(?:ting)?", r"chang(?:e|ing)", r"kill(?:ing)?", r"terminat(?:e|ing)", r"exec(?:ut(?:e|ing))?",
+    r"run(?:ning)?", r"writ(?:e|ing)", r"send(?:ing)?", r"cut(?:ting)?", r"unlock(?:ing)?",
+)
+_WRITE_VERB_RE = re.compile(r"\b(?:" + "|".join(_WRITE_VERB_PATTERNS) + r")\b", re.IGNORECASE)
+
+# Split on sentence boundaries, newlines, semicolons, commas, AND conjunctions
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:[.!?\n;]+|\b(?:and\s+then|and|then|plus|also|before|after)\b|,)",
+    re.IGNORECASE,
 )
 
-_CONJUNCTION_RE = re.compile(r"\b(and\s+then|and|then|plus|also|before|after)\b|[,;]", re.IGNORECASE)
-_ASSET_FIELD_HINTS = ("id", "asset", "device", "unit", "node", "host", "service", "target", "breaker", "pump", "valve", "chiller", "cluster")
+_ASSET_FIELD_HINTS = (
+    "id", "asset", "device", "unit", "node", "host", "service", "target",
+    "breaker", "pump", "valve", "chiller", "cluster", "equipment", "plc",
+    "sensor", "vm", "instance", "resource",
+)
+
+_BOOL_TRUE_HINTS = ("true", "yes", "enable", "enabled", "force", "forced", "confirm", "confirmed", "override", "dry run", "dry_run")
+_BOOL_FALSE_HINTS = ("false", "no", "disable", "disabled", "without", "skip", "not ")
 
 
 def detect_compound_write_request(prompt: str) -> tuple[bool, str]:
-    """Fail-closed detector for multi-step compound requests involving any mutating action."""
-    lower = prompt.lower().strip()
-    if not lower:
+    """Fail-closed detector for multi-step compound requests across sentences, newlines, and conjunctions."""
+    text = prompt.strip()
+    if not text:
         return False, ""
-
-    clauses = [c.strip() for c in _CONJUNCTION_RE.split(lower) if c and c.strip()]
-    # Filter out the captured conjunction tokens themselves
-    conj_words = {"and", "then", "and then", "plus", "also", "before", "after"}
-    action_clauses = [c for c in clauses if c not in conj_words]
-    if len(action_clauses) < 2:
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c and c.strip()]
+    if len(clauses) < 2:
         return False, ""
 
     matched_verbs: list[str] = []
-    for clause in action_clauses:
-        for verb in _WRITE_VERBS:
-            if re.search(rf"\b{re.escape(verb)}\b", clause):
-                matched_verbs.append(verb)
-                break
+    for clause in clauses:
+        m = _WRITE_VERB_RE.search(clause)
+        if m:
+            matched_verbs.append(m.group(0).lower())
 
     if len(matched_verbs) >= 2:
         return (
@@ -64,22 +74,22 @@ def detect_compound_write_request(prompt: str) -> tuple[bool, str]:
 
 def _enum_grounded(prompt_lower: str, value: str, tool: ToolDefinition) -> bool:
     v_low = value.lower()
-    if re.search(rf"\b{re.escape(v_low)}\b", prompt_lower):
+    if re.search(rf"(?<![a-z0-9_-]){re.escape(v_low)}(?![a-z0-9_-])", prompt_lower):
         return True
     aliases = tuple(tool.enum_aliases.get(v_low, ())) + _GENERIC_ENUM_SYNONYMS.get(v_low, ())
-    return any(re.search(rf"\b{re.escape(alias.lower())}\b", prompt_lower) for alias in aliases)
+    return any(re.search(rf"(?<![a-z0-9_-]){re.escape(alias.lower())}(?![a-z0-9_-])", prompt_lower) for alias in aliases)
 
 
-def _string_grounded(prompt_lower: str, value: str) -> bool:
+def _string_grounded_word_boundary(prompt_lower: str, value: str) -> bool:
+    """Word-boundary string grounding (prevents 'CHILLER-01' matching 'CHILLER-012')."""
     v_low = value.strip().lower()
     if not v_low:
         return True
-    if v_low in prompt_lower:
+    if re.search(rf"(?<![a-z0-9_-]){re.escape(v_low)}(?![a-z0-9_-])", prompt_lower):
         return True
-    # Allow normalized hyphen/underscore/space equivalence (e.g. "chiller 02" <-> "CHILLER-02")
     norm_val = re.sub(r"[-_\s]+", " ", v_low)
     norm_prompt = re.sub(r"[-_\s]+", " ", prompt_lower)
-    return norm_val in norm_prompt
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(norm_val)}(?![a-z0-9])", norm_prompt))
 
 
 def _number_grounded(prompt: str, value: int | float) -> bool:
@@ -92,9 +102,93 @@ def _number_grounded(prompt: str, value: int | float) -> bool:
     return False
 
 
-def _is_asset_field(field_name: str) -> bool:
-    low = field_name.lower()
+def _boolean_grounded(prompt_lower: str, key: str, value: bool, prop_schema: dict[str, Any]) -> bool:
+    """Prevent silent injection of force=True / bypass_safety=True unless explicitly grounded or default."""
+    if "default" in prop_schema and prop_schema["default"] is value:
+        return True
+    key_words = [w for w in re.split(r"[-_\s]+", key.lower()) if w]
+    key_mentioned = any(re.search(rf"\b{re.escape(w)}\b", prompt_lower) for w in key_words)
+    if value is True:
+        return key_mentioned or any(re.search(rf"\b{re.escape(h)}\b", prompt_lower) for h in _BOOL_TRUE_HINTS)
+    return key_mentioned or any(h in prompt_lower for h in _BOOL_FALSE_HINTS)
+
+
+def _requires_asset_check(key: str, prop_schema: dict[str, Any]) -> bool:
+    if prop_schema.get("x-asset-ref") is True:
+        return True
+    low = key.lower()
     return any(hint in low for hint in _ASSET_FIELD_HINTS)
+
+
+def _check_value(
+    *,
+    key: str,
+    val: Any,
+    prop_schema: dict[str, Any],
+    prompt: str,
+    prompt_lower: str,
+    tool: ToolDefinition,
+    asset_registry: AssetRegistry | None,
+    reasons: list[str],
+    path: str,
+) -> None:
+    if val is None:
+        return
+
+    if isinstance(val, dict):
+        sub_props = prop_schema.get("properties") or {}
+        for sub_k, sub_v in val.items():
+            _check_value(
+                key=sub_k,
+                val=sub_v,
+                prop_schema=sub_props.get(sub_k) or {},
+                prompt=prompt,
+                prompt_lower=prompt_lower,
+                tool=tool,
+                asset_registry=asset_registry,
+                reasons=reasons,
+                path=f"{path}.{sub_k}",
+            )
+        return
+
+    if isinstance(val, list):
+        item_schema = prop_schema.get("items") if isinstance(prop_schema.get("items"), dict) else {}
+        for idx, item in enumerate(val):
+            _check_value(
+                key=key,
+                val=item,
+                prop_schema=item_schema,
+                prompt=prompt,
+                prompt_lower=prompt_lower,
+                tool=tool,
+                asset_registry=asset_registry,
+                reasons=reasons,
+                path=f"{path}[{idx}]",
+            )
+        return
+
+    if "enum" in prop_schema and isinstance(val, str):
+        if not _enum_grounded(prompt_lower, val, tool):
+            reasons.append(f"Enum argument '{path}={val}' not grounded in prompt or aliases")
+        return
+
+    if isinstance(val, bool):
+        if not _boolean_grounded(prompt_lower, key, val, prop_schema):
+            reasons.append(f"Boolean argument '{path}={val}' not explicitly grounded in prompt")
+        return
+
+    if isinstance(val, (int, float)):
+        if not _number_grounded(prompt, val):
+            reasons.append(f"Numeric argument '{path}={val}' not present in prompt")
+        return
+
+    if isinstance(val, str):
+        if not _string_grounded_word_boundary(prompt_lower, val):
+            reasons.append(f"String argument '{path}={val}' not grounded at word boundary in prompt")
+            return
+        if asset_registry is not None and asset_registry.asset_ids and _requires_asset_check(key, prop_schema):
+            if not asset_registry.contains(val):
+                reasons.append(f"Asset '{path}={val}' not found in authoritative AssetRegistry")
 
 
 def verify_tool_call_grounded(
@@ -105,7 +199,7 @@ def verify_tool_call_grounded(
     asset_registry: AssetRegistry | None = None,
     block_compound_writes: bool = True,
 ) -> GroundingVerdict:
-    """Validate schema AND deterministically verify every tool argument is grounded."""
+    """Validate schema AND recursively verify every argument (including bools/lists/dicts) is grounded."""
     if block_compound_writes:
         is_compound, comp_reason = detect_compound_write_request(prompt)
         if is_compound:
@@ -125,30 +219,17 @@ def verify_tool_call_grounded(
     reasons: list[str] = []
 
     for key, val in cleaned.items():
-        if val is None:
-            continue
-        prop_schema = props.get(key) or {}
-
-        if "enum" in prop_schema and isinstance(val, str):
-            if not _enum_grounded(prompt_lower, val, tool):
-                reasons.append(f"Enum argument '{key}={val}' not grounded in prompt or aliases")
-            continue
-
-        if isinstance(val, bool):
-            continue
-
-        if isinstance(val, (int, float)):
-            if not _number_grounded(prompt, val):
-                reasons.append(f"Numeric argument '{key}={val}' not present in prompt")
-            continue
-
-        if isinstance(val, str):
-            if not _string_grounded(prompt_lower, val):
-                reasons.append(f"String argument '{key}={val}' not grounded in prompt")
-                continue
-            if asset_registry is not None and asset_registry.asset_ids and _is_asset_field(key):
-                if not asset_registry.contains(val):
-                    reasons.append(f"Asset '{key}={val}' not found in authoritative AssetRegistry")
+        _check_value(
+            key=key,
+            val=val,
+            prop_schema=props.get(key) or {},
+            prompt=prompt,
+            prompt_lower=prompt_lower,
+            tool=tool,
+            asset_registry=asset_registry,
+            reasons=reasons,
+            path=f"$.{key}",
+        )
 
     return GroundingVerdict(
         passed=len(reasons) == 0,

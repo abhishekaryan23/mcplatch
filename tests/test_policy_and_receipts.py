@@ -1,4 +1,4 @@
-"""In-memory tests for EdgePolicyEngine, unicode smuggling, approval tokens & HMAC key rotation."""
+"""In-memory tests for EdgePolicyEngine, unicode smuggling, single-use approvals & HMAC key rotation."""
 
 from __future__ import annotations
 
@@ -28,26 +28,24 @@ def test_invisible_unicode_smuggling_stripped_and_logged(tmp_path: Path) -> None
     assert "INVISIBLE_UNICODE_STRIPPED" in pre.redactions
 
 
-def test_policy_modes_and_out_of_band_approval_token(tmp_path: Path) -> None:
+def test_policy_modes_and_single_use_action_bound_approval(tmp_path: Path) -> None:
     change_tool = ToolDefinition(name="draft_work_order", description="Draft CMMS ticket", is_read_only=False, risk_class="CHANGE")
     destructive_tool = ToolDefinition(name="purge_logs", description="Delete logs", is_read_only=False, risk_class="DESTRUCTIVE", destructive_hint=True)
 
-    # 1. read_only_audit blocks all mutating tools
     ro = EdgePolicyEngine(EdgeSettings(policy_mode="read_only_audit", audit_log_path=tmp_path / "a.jsonl"))
-    assert ro.evaluate_tool_risk(change_tool, human_approved=True, approval_token="tok").verdict == "BLOCK"
+    assert ro.evaluate_tool_risk(change_tool, arguments={}, raw_prompt="p", human_approved=True, approval_token="tok").verdict == "BLOCK"
 
-    # 2. gated_edge_ops requires valid out-of-band approval token
     gated = EdgePolicyEngine(
         EdgeSettings(policy_mode="gated_edge_ops", approval_secret="rfid-badge-999", audit_log_path=tmp_path / "b.jsonl")
     )
-    assert gated.evaluate_tool_risk(change_tool, human_approved=True, approval_token="wrong").verdict == "REQUIRE_APPROVAL"
-    assert gated.evaluate_tool_risk(change_tool, human_approved=True, approval_token="rfid-badge-999").verdict == "ALLOW"
+    chg = gated.issue_approval_challenge(tool_name="draft_work_order", arguments={"asset_id": "UPS-A1"}, raw_prompt="draft UPS-A1")
+    assert gated.evaluate_tool_risk(change_tool, arguments={"asset_id": "UPS-A1"}, raw_prompt="draft UPS-A1", human_approved=True, approval_token="wrong").verdict == "REQUIRE_APPROVAL"
+    assert gated.evaluate_tool_risk(change_tool, arguments={"asset_id": "UPS-A1"}, raw_prompt="draft UPS-A1", human_approved=True, approval_token=chg.token).verdict == "ALLOW"
 
-    # 3. strict_airgapped permanently blocks DESTRUCTIVE tools even with approval token
     strict = EdgePolicyEngine(
         EdgeSettings(policy_mode="strict_airgapped", approval_secret="rfid-badge-999", audit_log_path=tmp_path / "c.jsonl")
     )
-    assert strict.evaluate_tool_risk(destructive_tool, human_approved=True, approval_token="rfid-badge-999").verdict == "BLOCK"
+    assert strict.evaluate_tool_risk(destructive_tool, arguments={}, raw_prompt="p", human_approved=True, approval_token="any").verdict == "BLOCK"
 
 
 def test_hmac_receipt_persists_and_verifies_across_key_rotation(tmp_path: Path) -> None:
@@ -59,12 +57,13 @@ def test_hmac_receipt_persists_and_verifies_across_key_rotation(tmp_path: Path) 
         model_id="qwen3.5:4b",
         raw_prompt="check CHILLER-02",
         tool_name="get_health",
+        arguments={"asset_id": "CHILLER-02"},
+        executed=True,
         verdict="ALLOW",
         abstained=False,
     )
     assert v1.verify_receipt(rcpt) is True
 
-    # Rotate to k2 while keeping k1 in keyring: old k1 receipt still verifies!
     v2 = EdgePolicyEngine(
         EdgeSettings(
             signing_key="secret-v2-99999999",
@@ -76,7 +75,6 @@ def test_hmac_receipt_persists_and_verifies_across_key_rotation(tmp_path: Path) 
     )
     assert v2.verify_receipt(rcpt) is True
 
-    # Tampering any field invalidates HMAC signature
     tampered = rcpt.to_dict()
     tampered["verdict"] = "BLOCK"
     assert v2.verify_receipt(tampered) is False
