@@ -141,12 +141,13 @@ When an API key is set, or in `strict_airgapped` mode, a tool counts as read-onl
 
 ## What it fits today
 
-| | |
-|---|---|
-| **Good fit** | Tools that take exact values: IDs, numbers, names and fixed options. Examples are infrastructure, plant equipment, tickets and admin tools. |
-| **Not supported yet** | Text the model writes itself, such as an email body, code or an SQL query. MCPLatch refuses it because the user never said those words. |
-| **Not supported yet** | Plugging MCPLatch into Claude Desktop, Cursor or other MCP clients as a server. Apps call its HTTP API instead. |
-| **Not supported yet** | Connecting local command-line (stdio) MCP servers through the API or settings. |
+**Good fit:** tools that take exact values, such as IDs, numbers, names and fixed options. Examples are infrastructure, plant equipment, tickets and admin tools.
+
+**Not supported yet:**
+
+- **Text the model writes itself**, such as an email body, code or an SQL query. MCPLatch refuses it because the user never said those words.
+- **Use as an MCP server** from Claude Desktop, Cursor or other MCP clients. Apps call the HTTP API instead.
+- **Local command-line (stdio) MCP servers.** They can't be connected through the API or settings.
 
 MCPLatch only protects calls that go through it. Make sure your agent can't reach the MCP servers directly, and that your app sends the user's real words as the prompt.
 
