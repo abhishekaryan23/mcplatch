@@ -11,7 +11,7 @@ holds risky actions until a person approves them, and signs a record of every de
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-7B5CFF.svg)](https://modelcontextprotocol.io)
 
-[Quickstart](#quickstart) · [How it works](#how-it-works) · [What it fits](#what-it-fits-today) · [API](#http-api) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md)
+[Quickstart](#quickstart) · [Setup](docs/setup.md) · [How it works](#how-it-works) · [What it fits](#what-it-fits-today) · [API](#http-api) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md)
 
 [![MCPLatch in 46 seconds: a padlock bouncer checks an AI agent's tool calls](assets/mcplatch-demo.gif)](assets/mcplatch-video.mp4)
 
@@ -109,6 +109,17 @@ mcplatch verify-ledger --ledger data/audit_receipts.jsonl
 
 To stop the demo, run `kill %1 %2`.
 
+## Set it up for real use
+
+```bash
+./setup.sh   # installs MCPLatch and creates your private keys
+./start.sh   # starts it at http://127.0.0.1:8780
+```
+
+**Where to run it:** on the same computer as your agent if you're trying it out, or on its own small computer or virtual machine near your tools for real work. Either way, the agent must reach your tools only through MCPLatch.
+
+The [setup guide](docs/setup.md) covers connecting your tools and agent, and keeping MCPLatch running.
+
 ## How it works
 
 ```mermaid
@@ -153,15 +164,14 @@ MCPLatch only protects calls that go through it. Make sure your agent can't reac
 
 ## Use it with a local model
 
-Point MCPLatch at any OpenAI-compatible server, such as Ollama, llama.cpp, vLLM or MLX-LM:
+MCPLatch works with any OpenAI-compatible server, such as Ollama, llama.cpp, vLLM or MLX-LM. Set its address and model name in `.env`:
 
 ```bash
-export MCPLATCH_BACKEND_URL=http://127.0.0.1:11434/v1
-export MCPLATCH_BACKEND_MODEL=qwen3.5:4b
-mcplatch serve --port 8780 --strict-signing
+MCPLATCH_BACKEND_URL=http://127.0.0.1:11434/v1
+MCPLATCH_BACKEND_MODEL=qwen3.5:4b
 ```
 
-Then send requests to `/v1/chat/completions`. For real use, set your own keys first. [.env.example](.env.example) lists them, and [Configuration](docs/configuration.md) explains each one. `mcplatch serve` won't start without an API key and an approver key, unless you pass `--insecure-dev` for local testing.
+Restart MCPLatch, then send requests to `/v1/chat/completions`. [Configuration](docs/configuration.md) explains every setting. `mcplatch serve` won't start without an API key and an approver key, unless you pass `--insecure-dev` for local testing.
 
 ## HTTP API
 
@@ -191,6 +201,7 @@ Then send requests to `/v1/chat/completions`. For real use, set your own keys fi
 
 ## Documentation
 
+- [Setup guide](docs/setup.md): where to run it, how to install it and how to keep it running
 - [Configuration](docs/configuration.md): every setting, plus the security rules
 - [Architecture](docs/architecture.md): design and deployment
 - [Code map](docs/llm_wiki.md): modules and their contracts
