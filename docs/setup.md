@@ -53,7 +53,17 @@ cd ~/mcplatch
 ./start.sh
 ```
 
-`setup.sh` installs MCPLatch inside its own folder and creates a private `.env` file with new random keys. `start.sh` starts it at `http://127.0.0.1:8780`, where only this computer can reach it.
+Or install the package, without the repository:
+
+```bash
+python3 -m venv ~/mcplatch/.venv
+cd ~/mcplatch
+.venv/bin/pip install mcplatch
+.venv/bin/mcplatch init
+.venv/bin/mcplatch serve --env-file .env
+```
+
+Both ways create a private `.env` file with new random keys and start MCPLatch at `http://127.0.0.1:8780`, where only this computer can reach it.
 
 To check that it's running, open a second terminal:
 
@@ -209,8 +219,7 @@ To stop it, run `launchctl bootout gui/$(id -u)/mcplatch`.
 
 ```bash
 cd ~/mcplatch
-set -a; source .env; set +a
-.venv/bin/mcplatch verify-ledger --ledger data/audit_receipts.jsonl
+.venv/bin/mcplatch verify-ledger --env-file .env --ledger data/audit_receipts.jsonl
 ```
 
 Back up `.env` and the `data` folder somewhere safe, and keep them apart. Anyone who has both the signing key and the log could change the log without being noticed.

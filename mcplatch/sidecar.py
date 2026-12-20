@@ -16,6 +16,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from mcplatch import __version__
 from mcplatch.backend import DeterministicMockBackend, InferenceBackend, OpenAICompatibleLocalBackend
 from mcplatch.config import EdgeSettings, load_asset_ids_from_file
 from mcplatch.contracts import (
@@ -406,7 +407,7 @@ def create_sidecar_app(
         asset_registry=asset_registry,
         initial_tools=initial_tools,
     )
-    app = FastAPI(title="MCPLatch Edge Governance Sidecar", version="1.0.0")
+    app = FastAPI(title="MCPLatch Edge Governance Sidecar", version=__version__)
     rate_lock = threading.Lock()
     rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
@@ -498,7 +499,7 @@ def create_sidecar_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "1.0.0",
+            "version": __version__,
             "policy_mode": cfg.policy_mode,
             "backend_model": runtime.backend.model_id,
             "registered_tools": len(runtime.tools),
