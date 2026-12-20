@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcplatch"
-version = "1.0.0"
+version = "1.0.1"
 description = "A safety latch for AI tool calls: checks MCP tool calls against what the user asked, holds risky ones for approval, and signs a log."
 readme = "README.md"
 license = "MIT"

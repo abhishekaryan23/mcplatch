@@ -7,6 +7,7 @@
 MCPLatch checks each tool call against what the user actually asked for,<br>
 holds risky actions until a person approves them, and signs a record of every decision.
 
+[![PyPI](https://img.shields.io/pypi/v/mcplatch.svg)](https://pypi.org/project/mcplatch/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-7B5CFF.svg)](https://modelcontextprotocol.io)
@@ -125,17 +126,7 @@ The [setup guide](docs/setup.md) covers connecting your tools and agent, and kee
 
 ## How it works
 
-```mermaid
-flowchart LR
-    App["Your app<br/>+ local model"] -->|"user's words<br/>+ tool call"| Schema
-    subgraph MCPLatch
-        Schema["Schema<br/>check"] --> Ground["Did the user<br/>ask for this?"]
-        Ground --> Risk["Risk and<br/>approval"]
-    end
-    Risk -->|allowed| Tools["MCP servers"]
-    Person(["Approver"]) -.->|"one-time token"| Risk
-    MCPLatch -.->|"every decision"| Log[("Signed log")]
-```
+![How MCPLatch works: your app sends the user's words and the tool call. MCPLatch checks the schema, checks that the user asked for it, and checks the risk and approval. Allowed calls go to your MCP servers, and every decision goes to a signed log.](assets/how-it-works.png)
 
 1. **Schema check.** Unknown fields, wrong types and malformed arguments are refused.
 2. **Grounding.** Each ID, number and option must appear in the user's own words. "Set it to 40, not 90" allows 40 and refuses 90. Asset IDs must also be on your approved list.
