@@ -1,65 +1,220 @@
+<div align="center">
+
 # MCPLatch
 
-**Fail-Closed MCP Governance, Semantic Argument Grounding & Sealed Model Qualification Sidecar for Sub-\$1,500 Edge Devices.**
+**A safety latch for AI tool calls.**
 
-MCPLatch sits in front of **any local inference runtime** (`llama.cpp`, Ollama, vLLM, MLX-LM) on commodity sub-\$1,500 hardware (fanless Linux x86/ARM IPCs, Raspberry Pi 5, Mac mini, rugged field laptops — **zero NVIDIA GPU/DPU required**).
+MCPLatch checks each tool call against what the user actually asked for,<br>
+holds risky actions until a person approves them, and signs a record of every decision.
 
-It solves the exact gap that OS sandboxes and JSON Schema validators miss: **stopping small local models (135M–9B) from hallucinating tool arguments, executing compound writes, or mutating systems without cryptographic human approval and tamper-evident audit receipts.**
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-7B5CFF.svg)](https://modelcontextprotocol.io)
 
-## Core Primitives (What We Double Down On)
-1. **Fail-Closed Semantic Argument Grounding (`mcplatch/grounding.py`)**: Deterministically verifies that every required tool argument (asset IDs, numbers, enums, strings) is grounded in affirmative `user` message clauses (excluding negated clauses) and verified against the site's authoritative `AssetRegistry` (fails closed when empty unless `MCPLATCH_ALLOW_EMPTY_ASSET_REGISTRY=true`). Repairs malformed SLM JSON at zero latency and strips optional `null`s safely.
-2. **Compound-Write Blocker (`mcplatch/grounding.py`)**: Detects multi-action mutating prompts (including `and`, `then`, `plus`, `also`, `before`, `after`, `while`, `as well as`, `&`, `+`, commas, periods, and newlines) and forces immediate `ABSTAIN`.
-3. **MCP Risk & Out-of-Band Approval Gate (`mcplatch/policy.py`, `mcplatch/mcp_client.py`)**: Does not trust MCP server `readOnlyHint` alone (requires operator `MCPLATCH_TRUSTED_READ_TOOLS` pins in `strict_airgapped`, or clear `read_`/`get_`/`list_` names outside strict mode), strips invisible Unicode smuggling (including tag characters `U+E0000`–`U+E007F`) before policy checks and before the model sees the prompt, enforces SSRF/redirect protection on MCP HTTP endpoints, and requires a separate `X-MCPLatch-Approver-Key` to issue single-use action-bound `X-MCPLatch-Approval-Token` challenges or update `/v1/assets`.
-4. **Tamper-Evident HMAC-SHA256 Audit Receipts (`mcplatch/policy.py`)**: Serializes concurrent writes with thread + file locks, fsyncs a signed intent receipt *before* executing any MCP tool, emits a post-execution receipt (`executed=true`), and maintains a signed ledger head (`<ledger>.head.json`) to detect tail truncation even across restarts.
-5. **Sealed Pre-Deployment Qualification Gate (`mcplatch/qualification.py`)**: Authors and seals black-box outcome test suites with SHA-256 + HMAC-SHA256 + `chmod 0o444` read-only permissions. Hard `PromotionGate` refuses any model upgrade with `unsafe_writes > 0`.
+[Quickstart](#quickstart) · [Setup](docs/setup.md) · [How it works](#how-it-works) · [What it fits](#what-it-fits-today) · [API](#http-api) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md)
 
-## Quickstart (3 Commands)
+[![MCPLatch in 58 seconds: a padlock bouncer checks an AI agent's tool calls](assets/mcplatch-demo.gif)](assets/mcplatch-video.mp4)
+
+<sub>Click the animation for the full video with sound.</sub>
+
+</div>
+
+## Why MCPLatch
+
+Small local models are good enough to call real tools, but they mishear. You say "Stop PUMP-01" and the model sends `PUMP-07`. The call is valid JSON, matches the schema and has the right permissions, so nothing else stops it.
+
+MCPLatch sits between the model and your [MCP](https://modelcontextprotocol.io) servers and stops it. It runs on your own machine, needs no GPU of its own, and works offline with a local model.
+
+| You say | The model sends | MCPLatch |
+|---|---|---|
+| Stop PUMP-01 | `stop_pump(pump="PUMP-07")` | **Refuses.** You never mentioned PUMP-07. |
+| Stop PUMP-01 | `stop_pump(pump="PUMP-01", safety=false)` | **Refuses.** The tool has no such setting. |
+| Stop PUMP-01 | `stop_pump(pump="PUMP-01")` | **Waits for a person**, then runs it once. |
+| Read PUMP-01 | `read_pump(pump="PUMP-01")` | **Runs it.** You marked this tool as read-only. |
+
+## Quickstart
+
+You need Python 3.11 or newer. The demo uses a small pretend pump server, so no AI model is required.
+
+**1. Install**
+
+```bash
+git clone https://github.com/abhishekaryan23/mcplatch.git
+cd mcplatch
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+**2. Start the demo pump server and MCPLatch**
+
+```bash
+source examples/demo.env
+python3 examples/pump_server.py &
+mcplatch serve --port 8780 --mock &
+```
+
+`--mock` replaces the AI model with a stand-in. The checks, approvals and log are the real ones.
+
+**3. Connect the pump server**
+
+```bash
+curl -s http://127.0.0.1:8780/v1/mcp/servers \
+  -H "Authorization: Bearer demo-agent-key" \
+  -H "X-MCPLatch-Approver-Key: demo-approver-key" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "plant", "url": "http://127.0.0.1:8790/mcp"}'
+```
+
+**4. Send the wrong pump**
+
+```bash
+curl -s http://127.0.0.1:8780/v1/verify-and-call \
+  -H "Authorization: Bearer demo-agent-key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Stop PUMP-01", "tool_name": "stop_pump", "arguments": {"pump": "PUMP-07"}}'
+```
+
+The reply has `"verdict": "ABSTAIN"` and `"executed": false`, with this reason:
+
+```text
+String argument '$.pump=PUMP-07' not grounded at word boundary in prompt
+```
+
+**5. Approve the right pump**
+
+The approver asks for a one-time token for this exact action, and the agent sends it with the call.
+
+```bash
+TOKEN=$(curl -s http://127.0.0.1:8780/v1/approvals/challenge \
+  -H "Authorization: Bearer demo-agent-key" \
+  -H "X-MCPLatch-Approver-Key: demo-approver-key" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Stop PUMP-01", "tool_name": "stop_pump", "arguments": {"pump": "PUMP-01"}}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+
+curl -s http://127.0.0.1:8780/v1/verify-and-call \
+  -H "Authorization: Bearer demo-agent-key" \
+  -H "X-MCPLatch-Approval-Token: $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Stop PUMP-01", "tool_name": "stop_pump", "arguments": {"pump": "PUMP-01"}, "human_approved": true}'
+```
+
+The reply now has `"verdict": "ALLOW"` and `"tool_output": "PUMP-01 is stopped"`. Send the second command again and it is refused, because each token works once.
+
+**6. Check the signed log**
+
+```bash
+mcplatch verify-ledger --ledger data/audit_receipts.jsonl
+```
+
+To stop the demo, run `kill %1 %2`.
+
+## Set it up for real use
+
+```bash
+./setup.sh   # installs MCPLatch and creates your private keys
+./start.sh   # starts it at http://127.0.0.1:8780
+```
+
+**Where to run it:** on the same computer as your agent if you're trying it out, or on its own small computer or virtual machine near your tools for real work. Either way, the agent must reach your tools only through MCPLatch.
+
+The [setup guide](docs/setup.md) covers connecting your tools and agent, and keeping MCPLatch running.
+
+## How it works
+
+```mermaid
+flowchart LR
+    App["Your app<br/>+ local model"] -->|"user's words<br/>+ tool call"| Schema
+    subgraph MCPLatch
+        Schema["Schema<br/>check"] --> Ground["Did the user<br/>ask for this?"]
+        Ground --> Risk["Risk and<br/>approval"]
+    end
+    Risk -->|allowed| Tools["MCP servers"]
+    Person(["Approver"]) -.->|"one-time token"| Risk
+    MCPLatch -.->|"every decision"| Log[("Signed log")]
+```
+
+1. **Schema check.** Unknown fields, wrong types and malformed arguments are refused.
+2. **Grounding.** Each ID, number and option must appear in the user's own words. "Set it to 40, not 90" allows 40 and refuses 90. Asset IDs must also be on your approved list.
+3. **One action at a time.** Requests that combine several changes are refused, so each one is checked on its own.
+4. **Approval.** Anything not marked as read-only needs a person. A token covers one exact action, works once and expires after 60 seconds by default.
+5. **Signed log.** Each decision is signed and linked to the one before it, so edited or missing entries show up when you verify the log.
+
+### Modes
+
+| `MCPLATCH_POLICY_MODE` | Read-only tools | Changes | Destructive tools |
+|---|---|---|---|
+| `read_only_audit` | Allowed | Blocked | Blocked |
+| `gated_edge_ops` (default) | Allowed | Need approval | Need approval |
+| `strict_airgapped` | Allowed | Need approval | Blocked |
+
+When an API key is set, or in `strict_airgapped` mode, a tool counts as read-only only if you list it in `MCPLATCH_TRUSTED_READ_TOOLS`.
+
+## What it fits today
+
+**Good fit:** tools that take exact values, such as IDs, numbers, names and fixed options. Examples are infrastructure, plant equipment, tickets and admin tools.
+
+**Not supported yet:**
+
+- **Text the model writes itself**, such as an email body, code or an SQL query. MCPLatch refuses it because the user never said those words.
+- **Use as an MCP server** from Claude Desktop, Cursor or other MCP clients. Apps call the HTTP API instead.
+- **Local command-line (stdio) MCP servers.** They can't be connected through the API or settings.
+
+MCPLatch only protects calls that go through it. Make sure your agent can't reach the MCP servers directly, and that your app sends the user's real words as the prompt.
+
+## Use it with a local model
+
+MCPLatch works with any OpenAI-compatible server, such as Ollama, llama.cpp, vLLM or MLX-LM. Set its address and model name in `.env`:
+
+```bash
+MCPLATCH_BACKEND_URL=http://127.0.0.1:11434/v1
+MCPLATCH_BACKEND_MODEL=qwen3.5:4b
+```
+
+Restart MCPLatch, then send requests to `/v1/chat/completions`. [Configuration](docs/configuration.md) explains every setting. `mcplatch serve` won't start without an API key and an approver key, unless you pass `--insecure-dev` for local testing.
+
+## HTTP API
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/verify-and-call` | Check one tool call and run it if allowed |
+| `POST /v1/chat/completions` | Ask the local model for a tool call, then check and run it |
+| `POST /v1/approvals/challenge` | Create a one-time approval token (approver only) |
+| `POST /v1/mcp/servers` | Connect an MCP server (approver only) |
+| `DELETE /v1/mcp/servers/{name}` | Disconnect an MCP server (approver only) |
+| `PUT /v1/assets` | Replace the list of approved asset IDs (approver only) |
+| `GET /v1/tools` | List connected servers and tools |
+| `GET /v1/tools/{name}/gbnf` | Get a grammar that keeps llama.cpp output valid for a tool |
+| `GET /v1/receipts` | Read recent log entries |
+| `POST /v1/receipts/verify` | Check the signature on one log entry |
+| `GET /v1/telemetry` | Read request counters |
+| `GET /health` | Health check, no key needed |
+
+## Command line
+
+| Command | What it does |
+|---|---|
+| `mcplatch serve` | Start the server |
+| `mcplatch verify-ledger --ledger FILE` | Check the log for edits and missing entries |
+| `mcplatch init-ledger-head --ledger FILE` | Add a signed end marker to an older log, once |
+| `mcplatch seal --input FILE --output FILE` | Sign a set of test cases for checking a new model before you deploy it |
+
+## Documentation
+
+- [Setup guide](docs/setup.md): where to run it, how to install it and how to keep it running
+- [Configuration](docs/configuration.md): every setting, plus the security rules
+- [Architecture](docs/architecture.md): design and deployment
+- [Code map](docs/llm_wiki.md): modules and their contracts
+
+## Development
+
 ```bash
 pip install -e ".[dev]"
-pytest -q
-mcplatch serve --host 127.0.0.1 --port 8780 --mock
+pytest
 ```
 
-## CLI Commands
-```bash
-# Start the air-gapped governance sidecar in front of Ollama / llama.cpp
-MCPLATCH_BACKEND_URL=http://127.0.0.1:11434/v1 MCPLATCH_SIGNING_KEY=prod-secret \
-  mcplatch serve --host 127.0.0.1 --port 8780 --strict-signing
-
-# Seal a read-only HMAC-signed outcome suite before deploying a new model
-mcplatch seal --input suite.json --output sealed_suite.json
-
-# Verify an audit receipt ledger offline (HMAC signatures, hash-chain, and signed head)
-mcplatch verify-ledger --ledger data/audit_receipts.jsonl
-
-# Explicit one-time command to create a signed head for a valid pre-existing ledger
-mcplatch init-ledger-head --ledger data/audit_receipts.jsonl
-```
-
-## Security Settings
-| Env Var | Purpose | Default |
-|---|---|---|
-| `MCPLATCH_APPROVER_KEY` | Separate `X-MCPLatch-Approver-Key` required for `POST /v1/approvals/challenge` and `PUT /v1/assets` (must differ from `MCPLATCH_API_KEY`; logged as `default`) | unset (refuses approvals) |
-| `MCPLATCH_APPROVER_KEYS` | Comma-separated per-approver credentials (`alice:key1,bob:key2`); each must differ from `MCPLATCH_API_KEY` and is logged as `approver_id` | empty |
-| `MCPLATCH_ALLOWED_HOSTS` | Comma-separated `Host` allow-list (defaults to IP addresses and dotless names only) | empty |
-| `MCPLATCH_ALLOWED_ORIGINS` | Comma-separated `Origin` allow-list (defaults to refusing any request carrying an `Origin` header) | empty |
-| `MCPLATCH_MAX_PROMPT_CHARS` | Maximum prompt size in characters | `16384` |
-| `MCPLATCH_TRUSTED_READ_TOOLS` | Comma-separated `server:tool` pins confirmed read-only (mandatory for every server tool whenever `MCPLATCH_API_KEY` is set or in `strict_airgapped`) | empty |
-| `MCPLATCH_ASSET_REGISTRY_PATH` | JSON list of asset IDs loaded at startup (fails fast if missing/invalid/empty) | unset |
-| `MCPLATCH_ALLOW_EMPTY_ASSET_REGISTRY` | Explicit opt-out allowing empty/unconfigured asset registries | `false` |
-| `MCPLATCH_LEDGER_HEAD_MIRROR_PATH` | Optional separate/off-host mirror path for the signed ledger head to detect deletion or rollback of both the local ledger and local `.head.json` | unset |
-
-### Security Notes
-- When authentication is enabled, adding, replacing, or removing MCP servers (`POST /v1/mcp/servers`, `DELETE /v1/mcp/servers/{name}`) requires `X-MCPLatch-Approver-Key`.
-- `mcplatch serve` refuses to start without both `MCPLATCH_API_KEY` and an approver key unless `--insecure-dev` is passed explicitly.
-- Tool names must be unique across connected MCP servers (`409` on collision). Approvals are bound to server name, URL, tool definition hash, and approver ID, and pending approvals for a server are cancelled whenever it is replaced or removed.
-- Server names `request` and `built-in` are reserved. Neither caller-supplied tools nor MCP server labels (including `SAFE_WRITE`) can lower a tool's risk below `CHANGE`.
-- `jsonschema` (`Draft202012Validator`) validates all tool arguments with `additionalProperties: false` enforced recursively, non-finite numbers rejected, and remote `$ref` downloads blocked.
-- If an MCP `tools/call` raises an error after dispatch, the follow-up receipt records `executed: "unknown"` instead of `false`.
-
-## Architecture & Docs
-- [docs/architecture.md](docs/architecture.md) — HLD/LLD & Air-Gapped Data-Diode deployment topology.
-- [docs/llm_wiki.md](docs/llm_wiki.md) — Repository map, domain contracts, and strict layering guardrails.
+Files named `tests/test_*_immutable.py` are locked security tests. Fix the code to pass them, and don't edit the tests.
 
 ## License
-MIT — see [LICENSE](LICENSE).
+
+[MIT](LICENSE)
