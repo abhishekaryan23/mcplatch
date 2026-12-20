@@ -2,6 +2,10 @@
 
 **Fail-Closed MCP Governance, Semantic Argument Grounding & Sealed Model Qualification Sidecar for Sub-\$1,500 Edge Devices.**
 
+[![MCPLatch in 46 seconds: a padlock bouncer checks an AI agent's tool calls](assets/mcplatch-demo.gif)](assets/mcplatch-video.mp4)
+
+<sub>Click the animation for the full video with sound.</sub>
+
 MCPLatch sits in front of **any local inference runtime** (`llama.cpp`, Ollama, vLLM, MLX-LM) on commodity sub-\$1,500 hardware (fanless Linux x86/ARM IPCs, Raspberry Pi 5, Mac mini, rugged field laptops — **zero NVIDIA GPU/DPU required**).
 
 It solves the exact gap that OS sandboxes and JSON Schema validators miss: **stopping small local models (135M–9B) from hallucinating tool arguments, executing compound writes, or mutating systems without cryptographic human approval and tamper-evident audit receipts.**
