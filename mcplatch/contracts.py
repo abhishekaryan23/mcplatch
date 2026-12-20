@@ -1,4 +1,4 @@
-"""Pure immutable domain contracts and explicit exceptions for SLM-Harness 3.0."""
+"""Pure immutable domain contracts and explicit exceptions for MCPLatch."""
 
 from __future__ import annotations
 
@@ -7,26 +7,31 @@ from typing import Any, Literal
 
 RiskClass = Literal["READ", "SAFE_WRITE", "CHANGE", "HIGH_IMPACT", "DESTRUCTIVE"]
 Verdict = Literal["ALLOW", "ABSTAIN", "REQUIRE_APPROVAL", "BLOCK"]
+ExecutionStatus = bool | Literal["unknown"]
 
 
-class HarnessError(Exception):
-    """Base domain exception for SLM-Harness 3.0."""
+class MCPLatchError(Exception):
+    """Base domain exception for MCPLatch."""
 
 
-class SchemaValidationError(HarnessError):
+class SchemaValidationError(MCPLatchError):
     """Raised when a model's tool arguments fail strict JSON Schema validation."""
 
 
-class ToolSecurityError(HarnessError):
+class ToolSecurityError(MCPLatchError):
     """Raised on SSRF, redirect, or unsafe MCP endpoint violations."""
 
 
-class SealedSuiteTamperError(HarnessError):
+class SealedSuiteTamperError(MCPLatchError):
     """Raised when a sealed outcome test suite fails SHA-256 or HMAC-SHA256 verification."""
 
 
-class BackendError(HarnessError):
+class BackendError(MCPLatchError):
     """Raised when the local inference backend is unreachable or returns an invalid payload."""
+
+
+class LedgerIntegrityError(MCPLatchError):
+    """Raised when the audit ledger or its signed head is truncated or tampered."""
 
 
 @dataclass(frozen=True)
@@ -71,7 +76,7 @@ class AssetRegistry:
 
     def contains(self, value: str) -> bool:
         if not self.asset_ids:
-            return True
+            return False
         if self.case_sensitive:
             return value in self.asset_ids
         return value.lower() in self._lowered
@@ -96,6 +101,8 @@ class PolicyDecision:
     violations: tuple[str, ...] = ()
     redactions: tuple[str, ...] = ()
     requires_human_approval: bool = False
+    approver_id: str | None = None
+    approval_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,10 @@ class ApprovalChallenge:
     arguments_sha256: str
     prompt_sha256: str
     token: str
+    tool_source: str = ""
+    server_url: str = ""
+    tool_def_sha256: str = ""
+    approver_id: str = "default"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -127,7 +138,7 @@ class AuditReceipt:
     prompt_sha256: str
     tool_name: str | None
     arguments_sha256: str
-    executed: bool
+    executed: ExecutionStatus
     verdict: Verdict
     abstained: bool
     violations: tuple[str, ...]
@@ -136,6 +147,9 @@ class AuditReceipt:
     key_id: str
     signature_alg: str
     signature: str
+    approver_id: str | None = None
+    approval_id: str | None = None
+    tool_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

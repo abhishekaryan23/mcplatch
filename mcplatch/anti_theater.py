@@ -35,7 +35,7 @@ def scan_repo_for_theater(repo_root: Path) -> list[str]:
                 )
 
     # 2. Verify sidecar.py actually executes MCP call_tool() (not a dead-code advisory stub)
-    sidecar_path = repo_root / "slm_harness" / "sidecar.py"
+    sidecar_path = repo_root / "mcplatch" / "sidecar.py"
     if sidecar_path.exists():
         sidecar_src = sidecar_path.read_text(encoding="utf-8")
         tree = ast.parse(sidecar_src)
@@ -53,7 +53,7 @@ def scan_repo_for_theater(repo_root: Path) -> list[str]:
             violations.append("sidecar.py: defaults unannotated caller tools to readOnlyHint=True (privilege escalation)")
 
     # 3. Verify grounding.py does NOT silently skip booleans
-    grounding_path = repo_root / "slm_harness" / "grounding.py"
+    grounding_path = repo_root / "mcplatch" / "grounding.py"
     if grounding_path.exists():
         g_src = grounding_path.read_text(encoding="utf-8")
         if re.search(r"if\s+isinstance\(\s*val\s*,\s*bool\s*\)\s*:\s*\n\s*(?:continue|return)\b", g_src):

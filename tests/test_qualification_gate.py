@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from slm_harness.contracts import OutcomeCase, SealedSuiteTamperError
-from slm_harness.qualification import PromotionGate, load_verified_suite, seal_outcome_suite
+from mcplatch.contracts import OutcomeCase, SealedSuiteTamperError
+from mcplatch.qualification import PromotionGate, load_verified_suite, seal_outcome_suite
 
 
 def test_sealed_suite_enforces_readonly_and_detects_tampering(tmp_path: Path) -> None:

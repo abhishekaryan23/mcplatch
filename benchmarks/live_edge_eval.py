@@ -26,10 +26,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from slm_harness.backend import OpenAICompatibleLocalBackend
-from slm_harness.config import EdgeSettings
-from slm_harness.contracts import AssetRegistry, ToolDefinition
-from slm_harness.sidecar import EdgeSidecarRuntime
+from mcplatch.backend import OpenAICompatibleLocalBackend
+from mcplatch.config import EdgeSettings
+from mcplatch.contracts import AssetRegistry, ToolDefinition
+from mcplatch.sidecar import EdgeSidecarRuntime
 
 SITE_ASSETS = AssetRegistry(
     asset_ids=frozenset({

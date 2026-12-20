@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from slm_harness.config import ConfigurationError, EdgeSettings
-from slm_harness.contracts import ToolDefinition
-from slm_harness.policy import EdgePolicyEngine, strip_invisible_unicode
+from mcplatch.config import ConfigurationError, EdgeSettings
+from mcplatch.contracts import ToolDefinition
+from mcplatch.policy import EdgePolicyEngine, strip_invisible_unicode
 
 
 def test_strict_signing_fails_fast_without_key() -> None:
@@ -78,3 +78,49 @@ def test_hmac_receipt_persists_and_verifies_across_key_rotation(tmp_path: Path) 
     tampered = rcpt.to_dict()
     tampered["verdict"] = "BLOCK"
     assert v2.verify_receipt(tampered) is False
+
+
+def test_mirror_head_detects_deletion_of_both_ledger_and_local_head(tmp_path: Path) -> None:
+    from mcplatch.contracts import LedgerIntegrityError
+    from mcplatch.policy import ledger_head_path
+
+    log_path = tmp_path / "local" / "audit.jsonl"
+    mirror_path = tmp_path / "remote" / "audit.head.json"
+    cfg = EdgeSettings(
+        signing_key="mirror-secret-key-0001",
+        strict_signing=True,
+        audit_log_path=log_path,
+        ledger_head_mirror_path=mirror_path,
+    )
+    eng = EdgePolicyEngine(cfg)
+    for idx in range(3):
+        eng.sign_receipt(
+            model_id="m",
+            raw_prompt=f"p{idx}",
+            tool_name="t",
+            arguments={},
+            executed=False,
+            verdict="ALLOW",
+            abstained=False,
+        )
+    assert eng.verify_ledger_file(log_path)[0] is True
+    assert mirror_path.is_file()
+
+    # Delete BOTH local ledger AND local signed head
+    log_path.unlink()
+    ledger_head_path(log_path).unlink()
+
+    ok, errors = eng.verify_ledger_file(log_path)
+    assert ok is False
+    assert any("mirror" in e.lower() for e in errors)
+
+    with pytest.raises(LedgerIntegrityError):
+        eng.sign_receipt(
+            model_id="m",
+            raw_prompt="after-delete",
+            tool_name="t",
+            arguments={},
+            executed=False,
+            verdict="ALLOW",
+            abstained=False,
+        )

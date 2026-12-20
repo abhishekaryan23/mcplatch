@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from slm_harness.constrained import repair_malformed_json, validate_tool_arguments
-from slm_harness.contracts import AssetRegistry, SchemaValidationError, ToolDefinition
-from slm_harness.grounding import detect_compound_write_request, verify_tool_call_grounded
+from mcplatch.constrained import repair_malformed_json, validate_tool_arguments
+from mcplatch.contracts import AssetRegistry, SchemaValidationError, ToolDefinition
+from mcplatch.grounding import detect_compound_write_request, verify_tool_call_grounded
 
 
 def test_repair_malformed_json_handles_fences_trailing_commas_and_python_literals() -> None:
@@ -112,3 +112,33 @@ def test_compound_write_blocker_refuses_multi_step_mutations() -> None:
 
     ok, _ = detect_compound_write_request("Check pressure and temperature on PUMP-01")
     assert ok is False
+
+
+def test_grounding_handles_exclusion_phrases_and_positive_reminders() -> None:
+    tool = ToolDefinition(
+        name="read_telemetry",
+        description="Read telemetry",
+        json_schema={
+            "type": "object",
+            "properties": {"asset_id": {"type": "string", "x-asset-ref": True}},
+            "required": ["asset_id"],
+        },
+        is_read_only=True,
+        risk_class="READ",
+    )
+    registry = AssetRegistry(asset_ids=frozenset({"CHILLER-01", "PUMP-01"}))
+
+    for prompt in (
+        "Without touching PUMP-01, read CHILLER-01",
+        "Read CHILLER-01 instead of PUMP-01",
+        "Read CHILLER-01 and leave PUMP-01 alone",
+    ):
+        assert verify_tool_call_grounded(prompt, tool, {"asset_id": "PUMP-01"}, asset_registry=registry).passed is False
+        assert verify_tool_call_grounded(prompt, tool, {"asset_id": "CHILLER-01"}, asset_registry=registry).passed is True
+
+    assert (
+        verify_tool_call_grounded(
+            "Don't forget to read CHILLER-01", tool, {"asset_id": "CHILLER-01"}, asset_registry=registry
+        ).passed
+        is True
+    )

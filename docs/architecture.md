@@ -1,16 +1,16 @@
-# SLM-Harness 3.0 Architecture
+# MCPLatch Architecture
 
 ## High-Level Design (Air-Gapped Sub-\$1,500 Edge Deployment)
 
 ```mermaid
 flowchart LR
     OT["Site Systems / OT / Historian<br/>(OPC-UA / Modbus / BMS / Local APIs)"] -->|"Unidirectional Read-Only<br/>Data Diode or Scoped Tap"| Box["Sub-$1,500 Edge Appliance<br/>(Linux IPC / RPi 5 / Mac mini)"]
-    subgraph Box["SLM-Harness 3.0 Sidecar (< 50 MB RAM)"]
+    subgraph Box["MCPLatch Sidecar (< 50 MB RAM)"]
         API["FastAPI Sidecar<br/>(OWASP Headers + Rate Limit + Auth)"] --> PolicyPre["Policy Pre-Flight<br/>(Unicode Smuggling Defense)"]
         PolicyPre --> Backend["Model-Agnostic Local Backend<br/>(llama.cpp / Ollama / vLLM / MLX)"]
         Backend --> DCCD["Zero-Latency JSON Repair<br/>+ Strict Schema Validator"]
         DCCD --> Ground["Fail-Closed Argument Grounding<br/>+ Asset Registry + Compound-Write Blocker"]
-        Ground --> PolicyPost["MCP Risk & Out-of-Band Approval Gate<br/>(X-SLM-Approval-Token)"]
+        Ground --> PolicyPost["MCP Risk & Out-of-Band Approval Gate<br/>(X-MCPLatch-Approval-Token)"]
         PolicyPost --> Receipt["HMAC-SHA256 WORM Audit Receipt<br/>(Persistent Key + key_id Rotation)"]
     end
     PolicyPost -->|"Approved Draft / Read-Only Call"| MCP["Internal MCP Servers<br/>(SSRF-Guarded HTTP / Stdio)"]

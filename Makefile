@@ -7,7 +7,7 @@ test:
 	pytest -q
 
 cov:
-	pytest --cov=slm_harness --cov-report=term-missing
+	pytest --cov=mcplatch --cov-report=term-missing
 
 serve:
-	python3 -m slm_harness.cli serve --host 127.0.0.1 --port 8780
+	python3 -m mcplatch.cli serve --host 127.0.0.1 --port 8780

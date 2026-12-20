@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
-from slm_harness.contracts import (
+from mcplatch.contracts import (
     OutcomeCase,
     QualificationReport,
     SealedSuiteTamperError,

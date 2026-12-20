@@ -11,3 +11,4 @@ data/
 .venv/
 venv/
 .DS_Store
+docs/media/

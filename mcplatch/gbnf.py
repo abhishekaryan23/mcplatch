@@ -10,8 +10,8 @@ import json
 import re
 from typing import Any
 
-from slm_harness.contracts import AssetRegistry, ToolDefinition
-from slm_harness.grounding import _requires_asset_check
+from mcplatch.contracts import AssetRegistry, ToolDefinition
+from mcplatch.grounding import _requires_asset_check
 
 _SAFE_RULE_RE = re.compile(r"[^a-zA-Z0-9]")
 

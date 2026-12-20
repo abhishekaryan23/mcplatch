@@ -10,11 +10,11 @@ from typing import Any, Protocol
 
 import httpx
 
-from slm_harness.contracts import BackendError, ToolDefinition
+from mcplatch.contracts import BackendError, ToolDefinition
 
 
 class InferenceBackend(Protocol):
-    """Protocol implemented by any local inference runtime sitting behind SLM-Harness 3.0."""
+    """Protocol implemented by any local inference runtime sitting behind MCPLatch."""
 
     model_id: str
 

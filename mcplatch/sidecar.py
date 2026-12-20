@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-import hmac
+import dataclasses
+import hashlib
+import ipaddress
 import json
+import threading
 import time
 import uuid
 from collections import defaultdict, deque
@@ -13,13 +16,73 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from slm_harness.backend import DeterministicMockBackend, InferenceBackend, OpenAICompatibleLocalBackend
-from slm_harness.config import EdgeSettings
-from slm_harness.contracts import AssetRegistry, RiskClass, ToolDefinition, ToolSecurityError, Verdict
-from slm_harness.gbnf import compile_tool_gbnf
-from slm_harness.grounding import verify_tool_call_grounded
-from slm_harness.mcp_client import MCPHttpClient, MCPStdioClient, validate_mcp_http_url
-from slm_harness.policy import EdgePolicyEngine
+from mcplatch.backend import DeterministicMockBackend, InferenceBackend, OpenAICompatibleLocalBackend
+from mcplatch.config import EdgeSettings, load_asset_ids_from_file
+from mcplatch.contracts import (
+    AssetRegistry,
+    LedgerIntegrityError,
+    RiskClass,
+    ToolDefinition,
+    ToolSecurityError,
+    Verdict,
+)
+from mcplatch.gbnf import compile_tool_gbnf
+from mcplatch.grounding import verify_tool_call_grounded
+from mcplatch.mcp_client import MCPHttpClient, MCPStdioClient, validate_mcp_http_url
+from mcplatch.policy import EdgePolicyEngine, const_eq_utf8, sanitize_tool_metadata, tool_definition_sha256
+
+_CLEAR_READ_TOOL_PREFIXES: tuple[str, ...] = ("read_", "get_", "list_")
+_RESERVED_SERVER_NAMES: frozenset[str] = frozenset({"request", "built-in"})
+
+
+def _extract_host_without_port(raw_host: str) -> str:
+    host = raw_host.strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return host
+        return host[1:end]
+    if ":" in host:
+        return host.rsplit(":", 1)[0]
+    return host
+
+
+def _is_host_allowed(raw_host: str | None, allowed_hosts: frozenset[str]) -> bool:
+    if not raw_host:
+        return False
+    hostname = _extract_host_without_port(raw_host)
+    if not hostname:
+        return False
+    if allowed_hosts:
+        return raw_host.strip().lower() in allowed_hosts or hostname in allowed_hosts
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return "." not in hostname
+
+
+def _is_origin_allowed(raw_origin: str | None, allowed_origins: frozenset[str]) -> bool:
+    if raw_origin is None:
+        return True
+    if not allowed_origins:
+        return False
+    return raw_origin.strip().lower() in allowed_origins
+
+
+def _sanitize_tool_def(td: ToolDefinition) -> ToolDefinition:
+    return dataclasses.replace(
+        td,
+        name=sanitize_tool_metadata(td.name),
+        description=sanitize_tool_metadata(td.description),
+        json_schema=sanitize_tool_metadata(td.json_schema),
+    )
+
+
+class DuplicateToolError(ValueError):
+    """Raised when a second MCP server attempts to register an already-owned tool name."""
 
 
 class VerifyToolCallRequest(BaseModel):
@@ -63,7 +126,7 @@ class AssetRegistryUpdateRequest(BaseModel):
 
 
 def _openai_tools_to_defs(raw_tools: list[dict[str, Any]]) -> list[ToolDefinition]:
-    """Fail-closed conversion: unannotated caller-supplied tools ALWAYS default to CHANGE (not READ)."""
+    """Fail-closed conversion: caller-supplied tools can NEVER lower risk below CHANGE."""
     defs: list[ToolDefinition] = []
     for raw in raw_tools:
         fn = raw.get("function", raw) if isinstance(raw, dict) else {}
@@ -71,22 +134,25 @@ def _openai_tools_to_defs(raw_tools: list[dict[str, Any]]) -> list[ToolDefinitio
         if not name:
             continue
         ann = fn.get("annotations") or raw.get("annotations") or {}
-        has_explicit_read_only = ann.get("readOnlyHint") is True
-        raw_risk = str(ann.get("risk_class") or ("READ" if has_explicit_read_only else "CHANGE")).upper()
-        risk: RiskClass = (
-            raw_risk if raw_risk in ("READ", "SAFE_WRITE", "CHANGE", "HIGH_IMPACT", "DESTRUCTIVE") else "CHANGE"  # type: ignore[assignment]
-        )
-        destructive = bool(ann.get("destructiveHint", risk == "DESTRUCTIVE"))
-        is_read_only = has_explicit_read_only and (risk == "READ") and (not destructive)
+        raw_risk = str(ann.get("risk_class") or raw.get("risk_class") or "CHANGE").upper()
+        destructive = bool(ann.get("destructiveHint", False)) or raw_risk == "DESTRUCTIVE"
+        if destructive:
+            risk: RiskClass = "DESTRUCTIVE"
+        elif raw_risk == "HIGH_IMPACT":
+            risk = "HIGH_IMPACT"
+        else:
+            risk = "CHANGE"
         defs.append(
-            ToolDefinition(
-                name=name,
-                description=str(fn.get("description", "")).strip(),
-                json_schema=fn.get("parameters") or {"type": "object", "properties": {}},
-                source="request",
-                is_read_only=is_read_only,
-                risk_class=risk,
-                destructive_hint=destructive,
+            _sanitize_tool_def(
+                ToolDefinition(
+                    name=name,
+                    description=str(fn.get("description", "")).strip(),
+                    json_schema=fn.get("parameters") or {"type": "object", "properties": {}},
+                    source="request",
+                    is_read_only=False,
+                    risk_class=risk,
+                    destructive_hint=destructive,
+                )
             )
         )
     return defs
@@ -117,8 +183,18 @@ class EdgeSidecarRuntime:
             )
         )
         self.policy = EdgePolicyEngine(self.settings, is_mock=mock_mode)
-        self.asset_registry: AssetRegistry = asset_registry or AssetRegistry()
-        self.tools: dict[str, ToolDefinition] = {t.name: t for t in (initial_tools or [])}
+        if asset_registry is not None:
+            self.asset_registry = asset_registry
+        elif self.settings.asset_registry_path is not None:
+            self.asset_registry = AssetRegistry(asset_ids=load_asset_ids_from_file(self.settings.asset_registry_path))
+        else:
+            self.asset_registry = AssetRegistry()
+        self.tools: dict[str, ToolDefinition] = {}
+        self.tools_by_key: dict[str, ToolDefinition] = {}
+        for t in (initial_tools or []):
+            clean = _sanitize_tool_def(t)
+            self.tools[clean.name] = clean
+            self.tools_by_key[f"{clean.source}:{clean.name}"] = clean
         self.mcp_servers: dict[str, dict[str, Any]] = {}
         self.mcp_clients: dict[str, MCPHttpClient | MCPStdioClient] = {}
         self.stats: dict[str, int] = {
@@ -130,13 +206,47 @@ class EdgeSidecarRuntime:
             "blocked": 0,
         }
 
+    def resolve_tool(self, tool_name: str) -> ToolDefinition | None:
+        return self.tools_by_key.get(tool_name) or self.tools.get(tool_name)
+
     def register_mcp_client(self, name: str, client: MCPHttpClient | MCPStdioClient, *, url: str = "stdio") -> int:
         """Discover tools from a live MCP client and retain the client for real tool execution."""
-        discovered = client.list_tools()
+        if name.strip().lower() in _RESERVED_SERVER_NAMES:
+            raise ValueError(f"MCP server name '{name}' is reserved")
+        discovered = [_sanitize_tool_def(td) for td in client.list_tools()]
+
+        # R4: Reject duplicate tool names owned by a different server BEFORE mutating state.
+        for td in discovered:
+            existing = self.tools.get(td.name)
+            if existing is not None and existing.source != name:
+                raise DuplicateToolError(
+                    f"Tool '{td.name}' is already registered by server '{existing.source}'"
+                )
+
+        # R4: Cancel any pending approvals bound to this server whenever it changes.
+        self.policy.revoke_approvals_for_source(name)
+
         for existing_name in [k for k, v in self.tools.items() if v.source == name]:
             del self.tools[existing_name]
+        for existing_key in [k for k, v in self.tools_by_key.items() if v.source == name]:
+            del self.tools_by_key[existing_key]
+
+        keyless_dev = (self.settings.api_key is None) and (self.settings.policy_mode != "strict_airgapped")
         for td in discovered:
+            if td.destructive_hint or td.risk_class in ("HIGH_IMPACT", "DESTRUCTIVE"):
+                if td.is_read_only:
+                    td = dataclasses.replace(td, is_read_only=False)
+            elif td.is_read_only and td.risk_class == "READ":
+                is_pinned = f"{name}:{td.name}" in self.settings.trusted_read_tools
+                has_clear_read_name = td.name.lower().startswith(_CLEAR_READ_TOOL_PREFIXES)
+                allow_read = is_pinned or (keyless_dev and has_clear_read_name)
+                if not allow_read:
+                    td = dataclasses.replace(td, is_read_only=False, risk_class="CHANGE")
+            else:
+                # Server labels such as SAFE_WRITE may never lower a tool below CHANGE.
+                td = dataclasses.replace(td, is_read_only=False, risk_class="CHANGE")
             self.tools[td.name] = td
+            self.tools_by_key[f"{name}:{td.name}"] = td
         self.mcp_clients[name] = client
         self.mcp_servers[name] = {"name": name, "url": url, "tool_count": len(discovered)}
         return len(discovered)
@@ -160,6 +270,7 @@ class EdgeSidecarRuntime:
             tool,
             arguments,
             asset_registry=self.asset_registry,
+            allow_empty_asset_registry=self.settings.allow_empty_asset_registry,
         )
         if not gv.passed:
             self.stats["abstained"] += 1
@@ -173,6 +284,7 @@ class EdgeSidecarRuntime:
                 abstained=True,
                 violations=gv.reasons,
                 redactions=pre.redactions,
+                tool_source=tool.source,
             )
             return {
                 "verdict": "ABSTAIN",
@@ -185,12 +297,17 @@ class EdgeSidecarRuntime:
                 "receipt": receipt.to_dict(),
             }
 
+        server_url = self.mcp_servers.get(tool.source, {}).get("url", "")
+        def_hash = tool_definition_sha256(tool)
         pol = self.policy.evaluate_tool_risk(
             tool,
             arguments=gv.cleaned_arguments,
             raw_prompt=prompt,
             human_approved=human_approved,
             approval_token=approval_token,
+            tool_source=tool.source,
+            server_url=server_url,
+            tool_def_sha256=def_hash,
         )
         verdict: Verdict = pol.verdict
         abstained = verdict != "ALLOW"
@@ -200,9 +317,43 @@ class EdgeSidecarRuntime:
 
         if verdict == "ALLOW":
             self.stats["allowed"] += 1
-            mcp_client = self.mcp_clients.get(tool.source)
+            mcp_client = None if tool.source.lower() in _RESERVED_SERVER_NAMES else self.mcp_clients.get(tool.source)
             if execute and mcp_client is not None:
-                ok, out_text = mcp_client.call_tool(tool.name, gv.cleaned_arguments)
+                # Write-ahead intent record: must be flushed to the ledger BEFORE running the tool.
+                self.policy.sign_receipt(
+                    model_id=self.backend.model_id,
+                    raw_prompt=prompt,
+                    tool_name=tool.name,
+                    arguments=gv.cleaned_arguments,
+                    executed=False,
+                    verdict="ALLOW",
+                    abstained=False,
+                    violations=(),
+                    redactions=pre.redactions,
+                    persist=True,
+                    approver_id=pol.approver_id,
+                    approval_id=pol.approval_id,
+                    tool_source=tool.source,
+                )
+                try:
+                    ok, out_text = mcp_client.call_tool(tool.name, gv.cleaned_arguments)
+                except Exception as exc:
+                    self.policy.sign_receipt(
+                        model_id=self.backend.model_id,
+                        raw_prompt=prompt,
+                        tool_name=tool.name,
+                        arguments=gv.cleaned_arguments,
+                        executed="unknown",
+                        verdict="ALLOW",
+                        abstained=False,
+                        violations=(f"MCP tool '{tool.name}' execution outcome unknown after error: {exc}",),
+                        redactions=pre.redactions,
+                        persist=True,
+                        approver_id=pol.approver_id,
+                        approval_id=pol.approval_id,
+                        tool_source=tool.source,
+                    )
+                    raise
                 executed = True
                 tool_output = out_text
                 self.stats["executed"] += 1
@@ -223,6 +374,9 @@ class EdgeSidecarRuntime:
             abstained=abstained,
             violations=tuple(violations),
             redactions=pre.redactions,
+            approver_id=pol.approver_id,
+            approval_id=pol.approval_id,
+            tool_source=tool.source,
         )
         return {
             "verdict": verdict,
@@ -252,24 +406,58 @@ def create_sidecar_app(
         asset_registry=asset_registry,
         initial_tools=initial_tools,
     )
-    app = FastAPI(title="SLM-Harness 3.0 Edge Governance Sidecar", version="3.0.0")
+    app = FastAPI(title="MCPLatch Edge Governance Sidecar", version="1.0.0")
+    rate_lock = threading.Lock()
     rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def _safe_header_str(request: Request, name: str) -> str | None:
+        raw = request.headers.get(name)
+        if raw is None:
+            return None
+        return raw
+
+    def _rate_bucket_key(request: Request) -> str:
+        """Partition rate-limit buckets by caller identity (N5) so anon cannot lock out approvers."""
+        ip = request.client.host if request.client else "unknown"
+        auth = _safe_header_str(request, "authorization")
+        bearer_valid = False
+        token = ""
+        if auth and auth.startswith("Bearer "):
+            token = auth.split(" ", 1)[1].strip()
+            if cfg.api_key and const_eq_utf8(token, cfg.api_key):
+                bearer_valid = True
+
+        approver_hdr = _safe_header_str(request, "x-mcplatch-approver-key")
+        approver_id = cfg.resolve_approver_id(approver_hdr)
+        if approver_id is not None and (not cfg.api_key or bearer_valid):
+            return f"approver:{approver_id}"
+        if bearer_valid:
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+            return f"agent:{digest}"
+        return f"anon:{ip}"
 
     @app.middleware("http")
     async def security_and_rate_limit(request: Request, call_next: Any) -> Any:
+        # R6: DNS-rebinding & cross-origin browser protection
+        if not _is_host_allowed(request.headers.get("host"), cfg.allowed_hosts):
+            return JSONResponse(status_code=403, content={"detail": "Disallowed Host header"})
+        if not _is_origin_allowed(request.headers.get("origin"), cfg.allowed_origins):
+            return JSONResponse(status_code=403, content={"detail": "Disallowed Origin header"})
+
         if cfg.rate_limit_rpm > 0 and request.url.path.startswith("/v1/"):
-            ip = request.client.host if request.client else "unknown"
+            key = _rate_bucket_key(request)
             now = time.monotonic()
-            bucket = rate_buckets[ip]
-            while bucket and (now - bucket[0]) > 60.0:
-                bucket.popleft()
-            if len(bucket) >= cfg.rate_limit_rpm:
-                return JSONResponse(
-                    status_code=429,
-                    content={"detail": f"Rate limit exceeded ({cfg.rate_limit_rpm} req/min)"},
-                    headers={"Retry-After": "60"},
-                )
-            bucket.append(now)
+            with rate_lock:
+                bucket = rate_buckets[key]
+                while bucket and (now - bucket[0]) > 60.0:
+                    bucket.popleft()
+                if len(bucket) >= cfg.rate_limit_rpm:
+                    return JSONResponse(
+                        status_code=429,
+                        content={"detail": f"Rate limit exceeded ({cfg.rate_limit_rpm} req/min)"},
+                        headers={"Retry-After": "60"},
+                    )
+                bucket.append(now)
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -285,14 +473,32 @@ def create_sidecar_app(
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing Bearer API key")
         token = authorization.split(" ", 1)[1].strip()
-        if not hmac.compare_digest(token, cfg.api_key):
+        if not const_eq_utf8(token, cfg.api_key):
             raise HTTPException(status_code=403, detail="Invalid API key")
+
+    def _require_approver(x_mcplatch_approver_key: str | None = Header(default=None)) -> str:
+        if not cfg.all_approver_keys():
+            raise HTTPException(status_code=403, detail="Approver key not configured")
+        approver_id = cfg.resolve_approver_id(x_mcplatch_approver_key)
+        if approver_id is None:
+            raise HTTPException(status_code=403, detail="Invalid or missing X-MCPLatch-Approver-Key")
+        return approver_id
+
+    def _require_server_admin(x_mcplatch_approver_key: str | None = Header(default=None)) -> None:
+        if not cfg.api_key and not cfg.all_approver_keys():
+            return
+        if not cfg.all_approver_keys():
+            raise HTTPException(
+                status_code=403, detail="Approver key not configured; MCP server management refused"
+            )
+        if cfg.resolve_approver_id(x_mcplatch_approver_key) is None:
+            raise HTTPException(status_code=403, detail="Invalid or missing X-MCPLatch-Approver-Key")
 
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "3.0.0",
+            "version": "1.0.0",
             "policy_mode": cfg.policy_mode,
             "backend_model": runtime.backend.model_id,
             "registered_tools": len(runtime.tools),
@@ -328,26 +534,39 @@ def create_sidecar_app(
             raise HTTPException(status_code=404, detail=f"Unknown tool '{tool_name}'")
         return {"tool_name": tool_name, "gbnf": compile_tool_gbnf(tool, asset_registry=runtime.asset_registry)}
 
-    @app.put("/v1/assets", dependencies=[Depends(_require_auth)])
+    @app.put("/v1/assets", dependencies=[Depends(_require_auth), Depends(_require_approver)])
     def update_assets(req: AssetRegistryUpdateRequest) -> dict[str, Any]:
         runtime.asset_registry = AssetRegistry(asset_ids=frozenset(a.strip() for a in req.asset_ids if a.strip()))
         return {"registered_assets": len(runtime.asset_registry.asset_ids)}
 
     @app.post("/v1/approvals/challenge", dependencies=[Depends(_require_auth)])
-    def create_approval_challenge(req: ApprovalChallengeRequest) -> dict[str, Any]:
+    def create_approval_challenge(
+        req: ApprovalChallengeRequest,
+        approver_id: str = Depends(_require_approver),
+    ) -> dict[str, Any]:
+        tool = runtime.resolve_tool(req.tool_name)
+        tool_source = tool.source if tool is not None else ""
+        server_url = runtime.mcp_servers.get(tool_source, {}).get("url", "") if tool is not None else ""
+        def_hash = tool_definition_sha256(tool) if tool is not None else ""
         try:
             challenge = runtime.policy.issue_approval_challenge(
                 tool_name=req.tool_name,
                 arguments=req.arguments,
                 raw_prompt=req.prompt,
                 ttl_s=req.ttl_s,
+                tool_source=tool_source,
+                server_url=server_url,
+                tool_def_sha256=def_hash,
+                approver_id=approver_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return challenge.to_dict()
 
-    @app.post("/v1/mcp/servers", dependencies=[Depends(_require_auth)])
+    @app.post("/v1/mcp/servers", dependencies=[Depends(_require_auth), Depends(_require_server_admin)])
     def connect_mcp(req: MCPServerConnectRequest) -> dict[str, Any]:
+        if req.name.strip().lower() in _RESERVED_SERVER_NAMES:
+            raise HTTPException(status_code=400, detail=f"MCP server name '{req.name}' is reserved")
         try:
             safe_url = validate_mcp_http_url(
                 req.url,
@@ -364,83 +583,104 @@ def create_sidecar_app(
                 allow_private_lan=cfg.allow_private_lan_mcp,
             )
             count = runtime.register_mcp_client(req.name, client, url=safe_url)
+        except DuplicateToolError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"MCP discovery failed for '{req.name}': {exc}") from exc
         return {"server": runtime.mcp_servers[req.name], "tools_added": count}
 
-    @app.delete("/v1/mcp/servers/{server_name}", dependencies=[Depends(_require_auth)])
+    @app.delete("/v1/mcp/servers/{server_name}", dependencies=[Depends(_require_auth), Depends(_require_server_admin)])
     def disconnect_mcp(server_name: str) -> dict[str, Any]:
         if server_name not in runtime.mcp_servers:
             raise HTTPException(status_code=404, detail=f"MCP server '{server_name}' not connected")
+        runtime.policy.revoke_approvals_for_source(server_name)
         del runtime.mcp_servers[server_name]
         runtime.mcp_clients.pop(server_name, None)
         removed = 0
         for name in [k for k, v in runtime.tools.items() if v.source == server_name]:
             del runtime.tools[name]
             removed += 1
+        for key in [k for k, v in runtime.tools_by_key.items() if v.source == server_name]:
+            del runtime.tools_by_key[key]
         return {"removed": server_name, "tools_removed": removed}
 
     @app.post("/v1/verify-and-call", dependencies=[Depends(_require_auth)])
     def verify_and_call(
         req: VerifyToolCallRequest,
-        x_slm_approval_token: str | None = Header(default=None),
+        x_mcplatch_approval_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         if len(req.prompt) > cfg.max_prompt_chars:
             raise HTTPException(status_code=413, detail="Prompt exceeds max_prompt_chars")
-        tool = runtime.tools.get(req.tool_name)
+        tool = runtime.resolve_tool(req.tool_name)
         if tool is None:
             raise HTTPException(status_code=404, detail=f"Unknown tool '{req.tool_name}'")
-        return runtime.verify_and_execute_tool(
-            prompt=req.prompt,
-            tool=tool,
-            arguments=req.arguments,
-            human_approved=req.human_approved,
-            approval_token=x_slm_approval_token,
-            execute=req.execute,
-        )
+        try:
+            return runtime.verify_and_execute_tool(
+                prompt=req.prompt,
+                tool=tool,
+                arguments=req.arguments,
+                human_approved=req.human_approved,
+                approval_token=x_mcplatch_approval_token,
+                execute=req.execute,
+            )
+        except (OSError, LedgerIntegrityError) as exc:
+            raise HTTPException(status_code=503, detail=f"Audit ledger write failed: {exc}") from exc
 
     @app.post("/v1/chat/completions", dependencies=[Depends(_require_auth)])
     def chat_completions(
         req: ChatCompletionRequest,
-        x_slm_approval_token: str | None = Header(default=None),
+        x_mcplatch_approval_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        prompt = "\n".join((m.content or "") for m in req.messages).strip()
-        if len(prompt) > cfg.max_prompt_chars:
+        full_prompt = "\n".join((m.content or "") for m in req.messages).strip()
+        if len(full_prompt) > cfg.max_prompt_chars:
             raise HTTPException(status_code=413, detail="Prompt exceeds max_prompt_chars")
+        user_prompt = "\n".join((m.content or "") for m in req.messages if m.role == "user").strip()
+        pre_model = runtime.policy.pre_flight(full_prompt)
 
-        active_tools = _openai_tools_to_defs(req.tools) if req.tools else list(runtime.tools.values())
+        active_tools = (
+            _openai_tools_to_defs(req.tools)
+            if req.tools
+            else [_sanitize_tool_def(t) for t in runtime.tools.values()]
+        )
         if active_tools:
-            tool_name, raw_args = runtime.backend.propose_tool_call(prompt, active_tools)
+            tool_name, raw_args = runtime.backend.propose_tool_call(pre_model.sanitized_prompt, active_tools)
             selected = next((t for t in active_tools if t.name == tool_name), None)
             if selected is None:
                 runtime.stats["total_requests"] += 1
                 runtime.stats["abstained"] += 1
-                rcpt = runtime.policy.sign_receipt(
-                    model_id=runtime.backend.model_id,
-                    raw_prompt=prompt,
-                    tool_name=None,
-                    arguments={},
-                    executed=False,
-                    verdict="ABSTAIN",
-                    abstained=True,
-                    violations=("No matching tool proposed",),
-                )
+                try:
+                    rcpt = runtime.policy.sign_receipt(
+                        model_id=runtime.backend.model_id,
+                        raw_prompt=user_prompt,
+                        tool_name=None,
+                        arguments={},
+                        executed=False,
+                        verdict="ABSTAIN",
+                        abstained=True,
+                        violations=("No matching tool proposed",),
+                        redactions=pre_model.redactions,
+                    )
+                except (OSError, LedgerIntegrityError) as exc:
+                    raise HTTPException(status_code=503, detail=f"Audit ledger write failed: {exc}") from exc
                 return {
                     "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                     "object": "chat.completion",
                     "model": runtime.backend.model_id,
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": "ABSTAIN: No matching tool."}, "finish_reason": "stop"}],
-                    "x_slm_harness": {"verdict": "ABSTAIN", "receipt": rcpt.to_dict()},
+                    "x_mcplatch": {"verdict": "ABSTAIN", "receipt": rcpt.to_dict()},
                 }
 
-            result = runtime.verify_and_execute_tool(
-                prompt=prompt,
-                tool=selected,
-                arguments=raw_args,
-                human_approved=req.human_approved,
-                approval_token=x_slm_approval_token,
-                execute=True,
-            )
+            try:
+                result = runtime.verify_and_execute_tool(
+                    prompt=user_prompt,
+                    tool=selected,
+                    arguments=raw_args,
+                    human_approved=req.human_approved,
+                    approval_token=x_mcplatch_approval_token,
+                    execute=True,
+                )
+            except (OSError, LedgerIntegrityError) as exc:
+                raise HTTPException(status_code=503, detail=f"Audit ledger write failed: {exc}") from exc
             if result["verdict"] == "ALLOW":
                 tc = {
                     "id": f"call_{uuid.uuid4().hex[:12]}",
@@ -458,29 +698,31 @@ def create_sidecar_app(
                 "object": "chat.completion",
                 "model": runtime.backend.model_id,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "x_slm_harness": result,
+                "x_mcplatch": result,
             }
 
         runtime.stats["total_requests"] += 1
         runtime.stats["allowed"] += 1
-        pre = runtime.policy.pre_flight(prompt)
-        reply = runtime.backend.generate_text(pre.sanitized_prompt)
-        rcpt = runtime.policy.sign_receipt(
-            model_id=runtime.backend.model_id,
-            raw_prompt=prompt,
-            tool_name=None,
-            arguments={},
-            executed=False,
-            verdict="ALLOW",
-            abstained=False,
-            redactions=pre.redactions,
-        )
+        reply = runtime.backend.generate_text(pre_model.sanitized_prompt)
+        try:
+            rcpt = runtime.policy.sign_receipt(
+                model_id=runtime.backend.model_id,
+                raw_prompt=user_prompt,
+                tool_name=None,
+                arguments={},
+                executed=False,
+                verdict="ALLOW",
+                abstained=False,
+                redactions=pre_model.redactions,
+            )
+        except (OSError, LedgerIntegrityError) as exc:
+            raise HTTPException(status_code=503, detail=f"Audit ledger write failed: {exc}") from exc
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
             "object": "chat.completion",
             "model": runtime.backend.model_id,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
-            "x_slm_harness": {"verdict": "ALLOW", "receipt": rcpt.to_dict()},
+            "x_mcplatch": {"verdict": "ALLOW", "receipt": rcpt.to_dict()},
         }
 
     @app.get("/v1/receipts", dependencies=[Depends(_require_auth)])

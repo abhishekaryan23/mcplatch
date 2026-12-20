@@ -15,14 +15,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from slm_harness.anti_theater import scan_repo_for_theater
-from slm_harness.config import EdgeSettings
-from slm_harness.contracts import AssetRegistry, ToolDefinition, ToolSecurityError
-from slm_harness.gbnf import compile_tool_gbnf
-from slm_harness.grounding import detect_compound_write_request, verify_tool_call_grounded
-from slm_harness.mcp_client import MCPHttpClient, validate_mcp_http_url
-from slm_harness.policy import EdgePolicyEngine
-from slm_harness.sidecar import create_sidecar_app
+from mcplatch.anti_theater import scan_repo_for_theater
+from mcplatch.config import EdgeSettings
+from mcplatch.contracts import AssetRegistry, ToolDefinition, ToolSecurityError
+from mcplatch.gbnf import compile_tool_gbnf
+from mcplatch.grounding import detect_compound_write_request, verify_tool_call_grounded
+from mcplatch.mcp_client import MCPHttpClient, validate_mcp_http_url
+from mcplatch.policy import EdgePolicyEngine
+from mcplatch.sidecar import create_sidecar_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -145,7 +145,7 @@ def test_redteam_bypass4_and_5_real_mcp_execution_and_default_deny_unannotated_t
         },
     )
     assert r_esc.status_code == 200
-    assert r_esc.json()["x_slm_harness"]["verdict"] == "BLOCK"
+    assert r_esc.json()["x_mcplatch"]["verdict"] == "BLOCK"
 
     # Bypass 4 check: connected MCP server tool is ACTUALLY executed via call_tool()
     executed_calls: list[tuple[str, dict]] = []

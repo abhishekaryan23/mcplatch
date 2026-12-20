@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from slm_harness.contracts import ToolSecurityError
-from slm_harness.mcp_client import parse_mcp_tool_definition, sanitize_mcp_result, validate_mcp_http_url
+from mcplatch.contracts import ToolSecurityError
+from mcplatch.mcp_client import parse_mcp_tool_definition, sanitize_mcp_result, validate_mcp_http_url
 
 
 def test_ssrf_guard_blocks_metadata_private_and_file_schemes() -> None:
