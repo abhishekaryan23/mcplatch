@@ -13,7 +13,7 @@ holds risky actions until a person approves them, and signs a record of every de
 
 [Quickstart](#quickstart) · [Setup](docs/setup.md) · [How it works](#how-it-works) · [What it fits](#what-it-fits-today) · [API](#http-api) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md)
 
-[![MCPLatch in 46 seconds: a padlock bouncer checks an AI agent's tool calls](assets/mcplatch-demo.gif)](assets/mcplatch-video.mp4)
+[![MCPLatch in 58 seconds: a padlock bouncer checks an AI agent's tool calls](assets/mcplatch-demo.gif)](assets/mcplatch-video.mp4)
 
 <sub>Click the animation for the full video with sound.</sub>
 

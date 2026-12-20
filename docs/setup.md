@@ -22,6 +22,17 @@ AI agent  -->  MCPLatch  -->  MCP servers (your real tools)
 | **The same computer as the agent** | Trying it out, personal use | An agent that can read your files can also read MCPLatch's keys |
 | **Its own small computer or virtual machine, near your tools** | Real work. **Recommended.** | You need to set up the network so the agent can reach only MCPLatch |
 
+Ideal places for real work:
+
+| Your situation | Where to put it |
+|---|---|
+| Factory, plant or building systems | A small industrial PC or mini PC on site, between the office network and the equipment network |
+| Company servers or a data center | A small Linux virtual machine on the management network |
+| Cloud | A small Linux virtual machine in a private network, with no public address |
+| Home lab or small office | A Mac mini, mini PC or Raspberry Pi 5 that stays on |
+
+Avoid the agent's own container or user account, laptops that sleep, and serverless services. The log needs a permanent disk, and pending approvals are kept in memory.
+
 Two rules matter more than the machine you pick:
 
 - **The agent must not be able to reach the MCP servers directly.** Otherwise it can go around MCPLatch. Use a firewall so only MCPLatch can connect to them.
