@@ -1,6 +1,6 @@
 # Configuration
 
-MCPLatch reads its settings from environment variables when it starts, and stops with an error if one is invalid. `./start.sh` loads them from `.env`. If you run `mcplatch` directly, load the file yourself first with `set -a; source .env; set +a`.
+MCPLatch reads its settings from environment variables when it starts, and stops with an error if one is invalid. `mcplatch init` creates a `.env` file with new keys, and `mcplatch serve --env-file .env` loads it. `./start.sh` does that for you. A variable that is already set wins over the file.
 
 ## Keys
 

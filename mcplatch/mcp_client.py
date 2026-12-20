@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from mcplatch import __version__
 from mcplatch.contracts import RiskClass, ToolDefinition, ToolSecurityError
 from mcplatch.policy import sanitize_tool_metadata, strip_invisible_unicode
 
@@ -306,7 +307,7 @@ class MCPHttpClient:
                 "params": {
                     "protocolVersion": _MCP_PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "mcplatch", "version": "1.0.0"},
+                    "clientInfo": {"name": "mcplatch", "version": __version__},
                 },
             }
             resp, data = self._post_pinned(init_payload, expect_id=init_id)
@@ -384,7 +385,7 @@ class MCPStdioClient:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "mcplatch", "version": "1.0.0"},
+                "clientInfo": {"name": "mcplatch", "version": __version__},
             },
         )
 

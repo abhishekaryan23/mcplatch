@@ -8,8 +8,4 @@ if [ ! -x .venv/bin/mcplatch ] || [ ! -f .env ]; then
   exit 1
 fi
 
-set -a
-# shellcheck disable=SC1091
-source ./.env
-set +a
-exec .venv/bin/mcplatch serve "$@"
+exec .venv/bin/mcplatch serve --env-file .env "$@"

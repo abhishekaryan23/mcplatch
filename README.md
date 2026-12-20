@@ -112,9 +112,12 @@ To stop the demo, run `kill %1 %2`.
 ## Set it up for real use
 
 ```bash
-./setup.sh   # installs MCPLatch and creates your private keys
-./start.sh   # starts it at http://127.0.0.1:8780
+pip install mcplatch
+mcplatch init                    # creates your private keys in .env
+mcplatch serve --env-file .env   # starts it at http://127.0.0.1:8780
 ```
+
+With [uv](https://docs.astral.sh/uv/), install it with `uv tool install mcplatch` instead.
 
 **Where to run it:** on the same computer as your agent if you're trying it out, or on its own small computer or virtual machine near your tools for real work. Either way, the agent must reach your tools only through MCPLatch.
 
@@ -194,10 +197,13 @@ Restart MCPLatch, then send requests to `/v1/chat/completions`. [Configuration](
 
 | Command | What it does |
 |---|---|
+| `mcplatch init` | Create a private `.env` file with new keys |
 | `mcplatch serve` | Start the server |
 | `mcplatch verify-ledger --ledger FILE` | Check the log for edits and missing entries |
 | `mcplatch init-ledger-head --ledger FILE` | Add a signed end marker to an older log, once |
 | `mcplatch seal --input FILE --output FILE` | Sign a set of test cases for checking a new model before you deploy it |
+
+Add `--env-file .env` to any command except `init` to load your settings.
 
 ## Documentation
 
