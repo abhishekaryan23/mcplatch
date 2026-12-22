@@ -27,6 +27,7 @@ MCPLatch reads its settings from environment variables when it starts, and stops
 | `MCPLATCH_ASSET_REGISTRY_PATH` | JSON file with the list of approved asset IDs | unset |
 | `MCPLATCH_ALLOW_EMPTY_ASSET_REGISTRY` | Accept asset IDs when no list is set. Less safe. | `false` |
 | `MCPLATCH_MAX_PROMPT_CHARS` | Longest prompt accepted, in characters | `16384` |
+| `MCPLATCH_RESULT_TTL_S` | How long JSON tool results are kept in memory for `from_results` references, in seconds (must be above `0`) | `600` |
 
 ## Network
 
@@ -44,6 +45,18 @@ MCPLatch reads its settings from environment variables when it starts, and stops
 |---|---|---|
 | `MCPLATCH_BACKEND_URL` | OpenAI-compatible server for the local model | `http://127.0.0.1:11434/v1` |
 | `MCPLATCH_BACKEND_MODEL` | Model name | `qwen3.5:4b` |
+
+## Optional System 1 Gate (Laya)
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `MCPLATCH_SYSTEM1_MODE` | `off`, `advise`, `escalate`, or `veto`. Strictly monotonic: never overrides a Layer 1 `ABSTAIN` or `BLOCK`. | `off` |
+| `MCPLATCH_SYSTEM1_MODEL` | Local Laya checkpoint directory (e.g. `data/models/laya-mcplatch`) or Hugging Face repo (`convaiinnovations/laya`) | unset |
+| `MCPLATCH_SYSTEM1_URL` | Optional local HTTP System 1 sidecar URL (keeps MCPLatch core memory under 50 MB) | unset |
+| `MCPLATCH_SYSTEM1_THRESHOLD` | Non-match probability threshold (`0.0 < t < 1.0`) for flagging or abstaining | `0.60` |
+| `MCPLATCH_SYSTEM1_ROUTE_TOOLS` | Use System 1 null-aware tool routing before calling the generative model on `/v1/chat/completions` | `false` |
+| `MCPLATCH_SYSTEM1_TOP_K` | Maximum number of shortlisted tools passed to the generative model when routing is on | `5` |
+| `MCPLATCH_SYSTEM1_TIMEOUT_S` | Timeout in seconds for HTTP System 1 calls (errors/timeouts fail closed in `escalate`/`veto` mode) | `5.0` |
 
 ## Audit log
 
@@ -69,8 +82,14 @@ MCPLatch reads its settings from environment variables when it starts, and stops
 
 **Approvals**
 
-- An approval is tied to the prompt, tool, arguments, server address, tool definition and approver. If any of them changes, the approval no longer works.
-- Replacing or removing a server cancels its pending approvals.
+- An approval is tied to the prompt, tool, arguments, server address, tool definition, `from_results` sources and approver. If any of them changes, the approval no longer works.
+- Replacing or removing a server cancels its pending approvals and forgets cached results from that server.
+
+**Earlier tool results (`from_results`)**
+
+- Successful calls that return a JSON object or array get a random in-memory `result_id` for `MCPLATCH_RESULT_TTL_S` seconds (bounded in count and size; never written to the audit log).
+- A follow-up call can pass `from_results: {"arg": "<result_id>"}` for top-level arguments whose value equals one whole text or number from that result.
+- Writes and cross-server transfers still need approval; only an operator-pinned read tool on the same server runs without approval. Schema, asset registry and user exclusions still apply.
 
 **Log**
 

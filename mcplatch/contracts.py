@@ -120,6 +120,31 @@ class ApprovalChallenge:
     server_url: str = ""
     tool_def_sha256: str = ""
     approver_id: str = "default"
+    from_results_sha256: str = ""
+    values_from_results: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class System1Audit:
+    """Calibrated, auditable decision record emitted by a System 1 model (e.g. Laya)."""
+
+    model_id: str
+    weights_sha256: str
+    mode: str
+    decision: Literal["match", "contradiction", "unrelated", "error"]
+    match_prob: float
+    contradiction_prob: float
+    unrelated_prob: float
+    confidence: float
+    act_probability: float
+    threshold: float
+    escalated: bool = False
+    vetoed: bool = False
+    latency_ms: float = 0.0
+    reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -150,9 +175,14 @@ class AuditReceipt:
     approver_id: str | None = None
     approval_id: str | None = None
     tool_source: str | None = None
+    values_from_results: dict[str, str] = field(default_factory=dict)
+    system1_audit: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.system1_audit is None:
+            data.pop("system1_audit", None)
+        return data
 
 
 @dataclass(frozen=True)

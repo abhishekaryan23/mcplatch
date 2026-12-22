@@ -23,6 +23,7 @@ from mcplatch.contracts import (
     AssetRegistry,
     LedgerIntegrityError,
     RiskClass,
+    System1Audit,
     ToolDefinition,
     ToolSecurityError,
     Verdict,
@@ -31,6 +32,8 @@ from mcplatch.gbnf import compile_tool_gbnf
 from mcplatch.grounding import verify_tool_call_grounded
 from mcplatch.mcp_client import MCPHttpClient, MCPStdioClient, validate_mcp_http_url
 from mcplatch.policy import EdgePolicyEngine, const_eq_utf8, sanitize_tool_metadata, tool_definition_sha256
+from mcplatch.result_store import ResultStore
+from mcplatch.system1 import HttpSystem1Engine, LayaSystem1Engine, System1Engine, make_error_audit
 
 _CLEAR_READ_TOOL_PREFIXES: tuple[str, ...] = ("read_", "get_", "list_")
 _RESERVED_SERVER_NAMES: frozenset[str] = frozenset({"request", "built-in"})
@@ -90,6 +93,7 @@ class VerifyToolCallRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=32_768)
     tool_name: str = Field(..., min_length=1, max_length=128)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    from_results: dict[str, str] = Field(default_factory=dict)
     human_approved: bool = Field(default=False)
     execute: bool = Field(default=True)
 
@@ -98,6 +102,7 @@ class ApprovalChallengeRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=32_768)
     tool_name: str = Field(..., min_length=1, max_length=128)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    from_results: dict[str, str] = Field(default_factory=dict)
     ttl_s: int | None = Field(default=None, ge=5, le=300)
 
 
@@ -170,6 +175,7 @@ class EdgeSidecarRuntime:
         mock_mode: bool = False,
         asset_registry: AssetRegistry | None = None,
         initial_tools: list[ToolDefinition] | None = None,
+        system1_engine: System1Engine | None = None,
     ) -> None:
         self.settings = settings.validate()
         self.mock_mode = mock_mode
@@ -183,6 +189,17 @@ class EdgeSidecarRuntime:
                 max_retries=self.settings.max_retries,
             )
         )
+        self.system1: System1Engine | None = system1_engine
+        if self.system1 is None and self.settings.system1_mode != "off":
+            if self.settings.system1_model:
+                self.system1 = LayaSystem1Engine(self.settings.system1_model)
+            elif self.settings.system1_url:
+                self.system1 = HttpSystem1Engine(
+                    self.settings.system1_url,
+                    timeout_s=self.settings.system1_timeout_s,
+                    allow_localhost=self.settings.allow_localhost_mcp,
+                    allow_private_lan=self.settings.allow_private_lan_mcp,
+                )
         self.policy = EdgePolicyEngine(self.settings, is_mock=mock_mode)
         if asset_registry is not None:
             self.asset_registry = asset_registry
@@ -198,6 +215,7 @@ class EdgeSidecarRuntime:
             self.tools_by_key[f"{clean.source}:{clean.name}"] = clean
         self.mcp_servers: dict[str, dict[str, Any]] = {}
         self.mcp_clients: dict[str, MCPHttpClient | MCPStdioClient] = {}
+        self.result_store = ResultStore(ttl_s=self.settings.result_ttl_s)
         self.stats: dict[str, int] = {
             "total_requests": 0,
             "allowed": 0,
@@ -224,8 +242,9 @@ class EdgeSidecarRuntime:
                     f"Tool '{td.name}' is already registered by server '{existing.source}'"
                 )
 
-        # R4: Cancel any pending approvals bound to this server whenever it changes.
+        # R4 & A8: Cancel pending approvals and forget cached results bound to this server whenever it changes.
         self.policy.revoke_approvals_for_source(name)
+        self.result_store.forget_server(name)
 
         for existing_name in [k for k, v in self.tools.items() if v.source == name]:
             del self.tools[existing_name]
@@ -252,6 +271,65 @@ class EdgeSidecarRuntime:
         self.mcp_servers[name] = {"name": name, "url": url, "tool_count": len(discovered)}
         return len(discovered)
 
+    def resolve_from_results(
+        self,
+        arguments: dict[str, Any],
+        from_results: dict[str, str] | None,
+    ) -> tuple[dict[str, dict[str, str]], list[str]]:
+        """Validate caller's from_results map against in-memory MCPLatch-executed results (A8)."""
+        if not from_results:
+            return {}, []
+        if not isinstance(arguments, dict):
+            return {}, ["Arguments must be a JSON object when using from_results"]
+        resolved: dict[str, dict[str, str]] = {}
+        errors: list[str] = []
+        for arg_name, result_id in from_results.items():
+            if not isinstance(arg_name, str) or arg_name not in arguments:
+                errors.append(f"from_results references absent top-level argument '{arg_name}'")
+                continue
+            entry = self.result_store.get(result_id) if isinstance(result_id, str) else None
+            if entry is None:
+                errors.append(f"Unknown or expired result_id '{result_id}' for argument '{arg_name}'")
+                continue
+            val = arguments[arg_name]
+            if not entry.contains_value(val):
+                errors.append(
+                    f"Argument '{arg_name}' value is not a whole text or number in result '{result_id}'"
+                )
+                continue
+            resolved[arg_name] = entry.metadata()
+        return resolved, errors
+
+    def evaluate_system1(
+        self,
+        *,
+        prompt: str,
+        tool: ToolDefinition,
+        arguments: dict[str, Any],
+    ) -> System1Audit | None:
+        """Run optional Layer 2 System 1 check with fail-closed error handling."""
+        if self.system1 is None or self.settings.system1_mode == "off":
+            return None
+        t0 = time.perf_counter()
+        try:
+            return self.system1.evaluate_call(
+                prompt=prompt,
+                tool=tool,
+                arguments=arguments,
+                threshold=self.settings.system1_threshold,
+                mode=self.settings.system1_mode,
+            )
+        except Exception as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            return make_error_audit(
+                model_id=getattr(self.system1, "model_id", "system1"),
+                weights_sha256=getattr(self.system1, "weights_sha256", ""),
+                mode=self.settings.system1_mode,
+                threshold=self.settings.system1_threshold,
+                reason=f"System 1 check failed closed ({type(exc).__name__}): {exc}",
+                latency_ms=ms,
+            )
+
     def verify_and_execute_tool(
         self,
         *,
@@ -261,10 +339,42 @@ class EdgeSidecarRuntime:
         human_approved: bool = False,
         approval_token: str | None = None,
         execute: bool = True,
+        from_results: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Fail-closed verification gate + live MCP execution when backed by a connected MCP client."""
         self.stats["total_requests"] += 1
         pre = self.policy.pre_flight(prompt)
+
+        resolved_meta, result_errors = self.resolve_from_results(arguments, from_results)
+        if result_errors:
+            self.stats["abstained"] += 1
+            receipt = self.policy.sign_receipt(
+                model_id=self.backend.model_id,
+                raw_prompt=prompt,
+                tool_name=tool.name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+                executed=False,
+                verdict="ABSTAIN",
+                abstained=True,
+                violations=tuple(result_errors),
+                redactions=pre.redactions,
+                tool_source=tool.source,
+                values_from_results={},
+            )
+            return {
+                "verdict": "ABSTAIN",
+                "tool_name": tool.name,
+                "cleaned_arguments": {},
+                "executed": False,
+                "tool_output": None,
+                "result_id": None,
+                "values_from_results": {},
+                "violations": result_errors,
+                "compound_write_blocked": False,
+                "receipt": receipt.to_dict(),
+            }
+
+        verified_from_results = {k: meta["result_id"] for k, meta in resolved_meta.items()}
 
         gv = verify_tool_call_grounded(
             pre.sanitized_prompt,
@@ -272,6 +382,7 @@ class EdgeSidecarRuntime:
             arguments,
             asset_registry=self.asset_registry,
             allow_empty_asset_registry=self.settings.allow_empty_asset_registry,
+            result_grounded_keys=frozenset(resolved_meta.keys()),
         )
         if not gv.passed:
             self.stats["abstained"] += 1
@@ -286,6 +397,7 @@ class EdgeSidecarRuntime:
                 violations=gv.reasons,
                 redactions=pre.redactions,
                 tool_source=tool.source,
+                values_from_results=verified_from_results,
             )
             return {
                 "verdict": "ABSTAIN",
@@ -293,13 +405,56 @@ class EdgeSidecarRuntime:
                 "cleaned_arguments": {},
                 "executed": False,
                 "tool_output": None,
+                "result_id": None,
+                "values_from_results": resolved_meta,
                 "violations": list(gv.reasons),
                 "compound_write_blocked": gv.compound_write_blocked,
                 "receipt": receipt.to_dict(),
             }
 
+        # Layer 2: optional monotonic System 1 semantic gate (runs ONLY after Layer 1 passes).
+        s1_audit = self.evaluate_system1(
+            prompt=pre.sanitized_prompt,
+            tool=tool,
+            arguments=gv.cleaned_arguments,
+        )
+        s1_dict = s1_audit.to_dict() if s1_audit is not None else None
+        if s1_audit is not None and s1_audit.vetoed:
+            self.stats["abstained"] += 1
+            receipt = self.policy.sign_receipt(
+                model_id=self.backend.model_id,
+                raw_prompt=prompt,
+                tool_name=tool.name,
+                arguments=gv.cleaned_arguments,
+                executed=False,
+                verdict="ABSTAIN",
+                abstained=True,
+                violations=(s1_audit.reason,),
+                redactions=pre.redactions,
+                tool_source=tool.source,
+                values_from_results=verified_from_results,
+                system1_audit=s1_dict,
+            )
+            return {
+                "verdict": "ABSTAIN",
+                "tool_name": tool.name,
+                "cleaned_arguments": {},
+                "executed": False,
+                "tool_output": None,
+                "result_id": None,
+                "values_from_results": resolved_meta,
+                "system1": s1_dict,
+                "violations": [s1_audit.reason],
+                "compound_write_blocked": False,
+                "receipt": receipt.to_dict(),
+            }
+
         server_url = self.mcp_servers.get(tool.source, {}).get("url", "")
         def_hash = tool_definition_sha256(tool)
+        cross_server_result = any(meta["server"] != tool.source for meta in resolved_meta.values())
+        is_pinned_read = f"{tool.source}:{tool.name}" in self.settings.trusted_read_tools
+        requires_result_approval = bool(resolved_meta) and (cross_server_result or not is_pinned_read)
+        s1_escalation_reason = s1_audit.reason if (s1_audit is not None and s1_audit.escalated) else None
         pol = self.policy.evaluate_tool_risk(
             tool,
             arguments=gv.cleaned_arguments,
@@ -309,11 +464,15 @@ class EdgeSidecarRuntime:
             tool_source=tool.source,
             server_url=server_url,
             tool_def_sha256=def_hash,
+            from_results=verified_from_results,
+            cross_server_result=requires_result_approval,
+            force_approval_reason=s1_escalation_reason,
         )
         verdict: Verdict = pol.verdict
         abstained = verdict != "ALLOW"
         executed = False
         tool_output: str | None = None
+        result_id: str | None = None
         violations = list(pol.violations)
 
         if verdict == "ALLOW":
@@ -335,6 +494,8 @@ class EdgeSidecarRuntime:
                     approver_id=pol.approver_id,
                     approval_id=pol.approval_id,
                     tool_source=tool.source,
+                    values_from_results=verified_from_results,
+                    system1_audit=s1_dict,
                 )
                 try:
                     ok, out_text = mcp_client.call_tool(tool.name, gv.cleaned_arguments)
@@ -353,12 +514,22 @@ class EdgeSidecarRuntime:
                         approver_id=pol.approver_id,
                         approval_id=pol.approval_id,
                         tool_source=tool.source,
+                        values_from_results=verified_from_results,
+                        system1_audit=s1_dict,
                     )
                     raise
                 executed = True
                 tool_output = out_text
                 self.stats["executed"] += 1
-                if not ok:
+                if ok and out_text is not None:
+                    stored = self.result_store.store_json_result(
+                        server=tool.source,
+                        tool_name=tool.name,
+                        raw_output=out_text,
+                    )
+                    if stored is not None:
+                        result_id = stored.result_id
+                elif not ok:
                     violations.append(f"MCP tool '{tool.name}' returned isError=true")
         elif verdict == "REQUIRE_APPROVAL":
             self.stats["approval_required"] += 1
@@ -378,17 +549,24 @@ class EdgeSidecarRuntime:
             approver_id=pol.approver_id,
             approval_id=pol.approval_id,
             tool_source=tool.source,
+            values_from_results=verified_from_results,
+            system1_audit=s1_dict,
         )
-        return {
+        response: dict[str, Any] = {
             "verdict": verdict,
             "tool_name": tool.name,
             "cleaned_arguments": gv.cleaned_arguments if verdict == "ALLOW" else {},
             "executed": executed,
             "tool_output": tool_output,
+            "result_id": result_id,
+            "values_from_results": resolved_meta,
             "violations": violations,
             "requires_human_approval": pol.requires_human_approval,
             "receipt": receipt.to_dict(),
         }
+        if s1_dict is not None:
+            response["system1"] = s1_dict
+        return response
 
 
 def create_sidecar_app(
@@ -398,6 +576,7 @@ def create_sidecar_app(
     mock_mode: bool = False,
     asset_registry: AssetRegistry | None = None,
     initial_tools: list[ToolDefinition] | None = None,
+    system1_engine: System1Engine | None = None,
 ) -> FastAPI:
     cfg = (settings or EdgeSettings()).validate()
     runtime = EdgeSidecarRuntime(
@@ -406,6 +585,7 @@ def create_sidecar_app(
         mock_mode=mock_mode,
         asset_registry=asset_registry,
         initial_tools=initial_tools,
+        system1_engine=system1_engine,
     )
     app = FastAPI(title="MCPLatch Edge Governance Sidecar", version=__version__)
     rate_lock = threading.Lock()
@@ -545,6 +725,9 @@ def create_sidecar_app(
         req: ApprovalChallengeRequest,
         approver_id: str = Depends(_require_approver),
     ) -> dict[str, Any]:
+        resolved_meta, result_errors = runtime.resolve_from_results(req.arguments, req.from_results)
+        if result_errors:
+            raise HTTPException(status_code=400, detail="; ".join(result_errors))
         tool = runtime.resolve_tool(req.tool_name)
         tool_source = tool.source if tool is not None else ""
         server_url = runtime.mcp_servers.get(tool_source, {}).get("url", "") if tool is not None else ""
@@ -559,10 +742,16 @@ def create_sidecar_app(
                 server_url=server_url,
                 tool_def_sha256=def_hash,
                 approver_id=approver_id,
+                values_from_results=resolved_meta,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return challenge.to_dict()
+        payload = challenge.to_dict()
+        if tool is not None and runtime.system1 is not None and cfg.system1_mode != "off":
+            s1_preview = runtime.evaluate_system1(prompt=req.prompt, tool=tool, arguments=req.arguments)
+            if s1_preview is not None:
+                payload["system1"] = s1_preview.to_dict()
+        return payload
 
     @app.post("/v1/mcp/servers", dependencies=[Depends(_require_auth), Depends(_require_server_admin)])
     def connect_mcp(req: MCPServerConnectRequest) -> dict[str, Any]:
@@ -595,6 +784,7 @@ def create_sidecar_app(
         if server_name not in runtime.mcp_servers:
             raise HTTPException(status_code=404, detail=f"MCP server '{server_name}' not connected")
         runtime.policy.revoke_approvals_for_source(server_name)
+        runtime.result_store.forget_server(server_name)
         del runtime.mcp_servers[server_name]
         runtime.mcp_clients.pop(server_name, None)
         removed = 0
@@ -623,6 +813,7 @@ def create_sidecar_app(
                 human_approved=req.human_approved,
                 approval_token=x_mcplatch_approval_token,
                 execute=req.execute,
+                from_results=req.from_results,
             )
         except (OSError, LedgerIntegrityError) as exc:
             raise HTTPException(status_code=503, detail=f"Audit ledger write failed: {exc}") from exc
@@ -644,8 +835,53 @@ def create_sidecar_app(
             else [_sanitize_tool_def(t) for t in runtime.tools.values()]
         )
         if active_tools:
-            tool_name, raw_args = runtime.backend.propose_tool_call(pre_model.sanitized_prompt, active_tools)
-            selected = next((t for t in active_tools if t.name == tool_name), None)
+            routed_tools = active_tools
+            if runtime.system1 is not None and cfg.system1_route_tools and len(active_tools) > 1:
+                try:
+                    shortlist, route_probs, none_prob = runtime.system1.route_tools(
+                        prompt=user_prompt,
+                        tools=active_tools,
+                        top_k=cfg.system1_top_k,
+                    )
+                    best_tool_prob = max((route_probs.get(t.name, 0.0) for t in shortlist), default=0.0)
+                    if none_prob >= cfg.system1_threshold and none_prob > best_tool_prob:
+                        runtime.stats["total_requests"] += 1
+                        runtime.stats["abstained"] += 1
+                        route_audit = {
+                            "model_id": runtime.system1.model_id,
+                            "weights_sha256": runtime.system1.weights_sha256,
+                            "mode": cfg.system1_mode,
+                            "decision": "unrelated",
+                            "none_prob": round(none_prob, 4),
+                            "route_probs": {k: round(v, 4) for k, v in route_probs.items()},
+                        }
+                        rcpt = runtime.policy.sign_receipt(
+                            model_id=runtime.backend.model_id,
+                            raw_prompt=user_prompt,
+                            tool_name=None,
+                            arguments={},
+                            executed=False,
+                            verdict="ABSTAIN",
+                            abstained=True,
+                            violations=(f"System 1 tool router abstained (none_prob={none_prob:.2f})",),
+                            redactions=pre_model.redactions,
+                            system1_audit=route_audit,
+                        )
+                        return {
+                            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                            "object": "chat.completion",
+                            "model": runtime.backend.model_id,
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ABSTAIN: No matching tool."}, "finish_reason": "stop"}],
+                            "x_mcplatch": {"verdict": "ABSTAIN", "system1": route_audit, "receipt": rcpt.to_dict()},
+                        }
+                    if shortlist:
+                        routed_tools = shortlist
+                except Exception:
+                    # Fail-closed routing fallback: keep full active_tools; Layer 1 & Layer 2 still guard execution.
+                    routed_tools = active_tools
+
+            tool_name, raw_args = runtime.backend.propose_tool_call(pre_model.sanitized_prompt, routed_tools)
+            selected = next((t for t in routed_tools if t.name == tool_name), None)
             if selected is None:
                 runtime.stats["total_requests"] += 1
                 runtime.stats["abstained"] += 1

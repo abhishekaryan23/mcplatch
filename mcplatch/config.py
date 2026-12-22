@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Literal
 
 PolicyMode = Literal["read_only_audit", "gated_edge_ops", "strict_airgapped"]
+System1Mode = Literal["off", "advise", "escalate", "veto"]
 
 VALID_POLICY_MODES: frozenset[str] = frozenset({"read_only_audit", "gated_edge_ops", "strict_airgapped"})
+VALID_SYSTEM1_MODES: frozenset[str] = frozenset({"off", "advise", "escalate", "veto"})
 
 
 class ConfigurationError(ValueError):
@@ -124,6 +126,7 @@ class EdgeSettings:
     strict_signing: bool = False
     approval_secret: str | None = None
     approval_ttl_s: int = 60
+    result_ttl_s: int = 600
     api_key: str | None = None
     approver_key: str | None = None
     approver_keys: dict[str, str] = field(default_factory=dict)
@@ -161,6 +164,13 @@ class EdgeSettings:
     allow_private_lan_mcp: bool = False
     backend_timeout_s: float = 30.0
     max_retries: int = 2
+    system1_mode: System1Mode = "off"
+    system1_model: str | None = None
+    system1_url: str | None = None
+    system1_threshold: float = 0.60
+    system1_route_tools: bool = False
+    system1_top_k: int = 5
+    system1_timeout_s: float = 5.0
 
     def validate(self) -> "EdgeSettings":
         if self.policy_mode not in VALID_POLICY_MODES:
@@ -187,8 +197,20 @@ class EdgeSettings:
             raise ConfigurationError("max_prompt_chars must be >= 256")
         if self.approval_ttl_s <= 0:
             raise ConfigurationError("approval_ttl_s must be > 0")
+        if self.result_ttl_s <= 0:
+            raise ConfigurationError("result_ttl_s must be > 0")
         if self.backend_timeout_s <= 0:
             raise ConfigurationError("backend_timeout_s must be > 0")
+        if self.system1_mode not in VALID_SYSTEM1_MODES:
+            raise ConfigurationError(
+                f"Invalid system1_mode '{self.system1_mode}'; expected one of {sorted(VALID_SYSTEM1_MODES)}"
+            )
+        if not (0.0 < self.system1_threshold < 1.0):
+            raise ConfigurationError("system1_threshold must be strictly between 0.0 and 1.0")
+        if self.system1_top_k < 1:
+            raise ConfigurationError("system1_top_k must be >= 1")
+        if self.system1_timeout_s <= 0:
+            raise ConfigurationError("system1_timeout_s must be > 0")
         return self
 
     @classmethod
@@ -196,6 +218,27 @@ class EdgeSettings:
         env_strict = os.environ.get("MCPLATCH_STRICT_SIGNING", "").lower() in ("1", "true", "yes")
         resolved_strict = env_strict if strict_signing is None else strict_signing
         mode = os.environ.get("MCPLATCH_POLICY_MODE", "gated_edge_ops").strip()
+        raw_result_ttl = os.environ.get("MCPLATCH_RESULT_TTL_S", "600").strip()
+        try:
+            result_ttl_s = int(raw_result_ttl)
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid MCPLATCH_RESULT_TTL_S '{raw_result_ttl}': must be an integer > 0") from exc
+        raw_s1_thresh = os.environ.get("MCPLATCH_SYSTEM1_THRESHOLD", "0.60").strip()
+        try:
+            system1_threshold = float(raw_s1_thresh)
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid MCPLATCH_SYSTEM1_THRESHOLD '{raw_s1_thresh}'") from exc
+        raw_s1_topk = os.environ.get("MCPLATCH_SYSTEM1_TOP_K", "5").strip()
+        try:
+            system1_top_k = int(raw_s1_topk)
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid MCPLATCH_SYSTEM1_TOP_K '{raw_s1_topk}'") from exc
+        raw_s1_timeout = os.environ.get("MCPLATCH_SYSTEM1_TIMEOUT_S", "5.0").strip()
+        try:
+            system1_timeout_s = float(raw_s1_timeout)
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid MCPLATCH_SYSTEM1_TIMEOUT_S '{raw_s1_timeout}'") from exc
+        s1_mode = os.environ.get("MCPLATCH_SYSTEM1_MODE", "off").strip().lower()
         settings = cls(
             backend_url=os.environ.get("MCPLATCH_BACKEND_URL", "http://127.0.0.1:11434/v1").strip(),
             backend_model=os.environ.get("MCPLATCH_BACKEND_MODEL", "qwen3.5:4b").strip(),
@@ -206,6 +249,7 @@ class EdgeSettings:
             strict_signing=resolved_strict,
             approval_secret=os.environ.get("MCPLATCH_APPROVAL_SECRET") or None,
             approval_ttl_s=int(os.environ.get("MCPLATCH_APPROVAL_TTL_S", "60")),
+            result_ttl_s=result_ttl_s,
             api_key=os.environ.get("MCPLATCH_API_KEY") or None,
             approver_key=os.environ.get("MCPLATCH_APPROVER_KEY") or None,
             approver_keys=_parse_approver_keys(os.environ.get("MCPLATCH_APPROVER_KEYS")),
@@ -228,5 +272,12 @@ class EdgeSettings:
             max_prompt_chars=int(os.environ.get("MCPLATCH_MAX_PROMPT_CHARS", "16384")),
             allow_localhost_mcp=os.environ.get("MCPLATCH_ALLOW_LOCALHOST_MCP", "false").lower() in ("1", "true", "yes"),
             allow_private_lan_mcp=os.environ.get("MCPLATCH_ALLOW_PRIVATE_LAN_MCP", "false").lower() in ("1", "true", "yes"),
+            system1_mode=s1_mode,  # type: ignore[arg-type]
+            system1_model=os.environ.get("MCPLATCH_SYSTEM1_MODEL") or None,
+            system1_url=os.environ.get("MCPLATCH_SYSTEM1_URL") or None,
+            system1_threshold=system1_threshold,
+            system1_route_tools=os.environ.get("MCPLATCH_SYSTEM1_ROUTE_TOOLS", "false").lower() in ("1", "true", "yes"),
+            system1_top_k=system1_top_k,
+            system1_timeout_s=system1_timeout_s,
         )
         return settings.validate()

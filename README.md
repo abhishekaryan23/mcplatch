@@ -129,10 +129,12 @@ The [setup guide](docs/setup.md) covers connecting your tools and agent, and kee
 ![How MCPLatch works: your app sends the user's words and the tool call. MCPLatch checks the schema, checks that the user asked for it, and checks the risk and approval. Allowed calls go to your MCP servers, and every decision goes to a signed log.](assets/how-it-works.png)
 
 1. **Schema check.** Unknown fields, wrong types and malformed arguments are refused.
-2. **Grounding.** Each ID, number and option must appear in the user's own words. "Set it to 40, not 90" allows 40 and refuses 90. Asset IDs must also be on your approved list.
-3. **One action at a time.** Requests that combine several changes are refused, so each one is checked on its own.
-4. **Approval.** Anything not marked as read-only needs a person. A token covers one exact action, works once and expires after 60 seconds by default.
-5. **Signed log.** Each decision is signed and linked to the one before it, so edited or missing entries show up when you verify the log.
+2. **Grounding.** Each ID, number and option must appear in the user's own words (whole names, grouped/word numbers, fixed options, or an untouched optional tool default). "Set it to 40, not 90" allows 40 and refuses 90. Asset IDs must also be on your approved list.
+3. **Values from earlier results (`from_results`).** Every successful tool call that returns JSON gets a random in-memory `result_id` (kept for `MCPLATCH_RESULT_TTL_S` seconds, default `600`, forgotten when its server changes or disconnects). A follow-up call to `/v1/verify-and-call` or `/v1/approvals/challenge` can pass `from_results: {"car": "<result_id>"}` for top-level arguments whose value equals one whole text or number in that result. Both endpoints return `values_from_results` showing which server and tool each value came from, and every signed receipt records the `result_id` (never the result text). Writes and sending a value to a different server still require human approval; only an operator-pinned read tool on the same server runs without approval.
+4. **Optional System 1 semantic gate (Laya).** Disabled by default (`MCPLATCH_SYSTEM1_MODE=off`). When enabled (`advise`, `escalate`, or `veto`) with a local `convaiinnovations/laya` or domain-adapted checkpoint (`pip install "mcplatch[system1]"` or an external HTTP sidecar), a single-pass decision model checks for implicit exclusions, swapped fields, silent default overrides, or wrong-tool calls—and can also route tools before the generative model. It is strictly monotonic (it can never override a Layer 1 refusal or `BLOCK`) and logs its model ID, weights SHA-256, and probabilities into every signed receipt.
+5. **One action at a time.** Requests that combine several changes are refused, so each one is checked on its own.
+6. **Approval.** Anything not marked as read-only needs a person. A token covers one exact action (including any `from_results` sources), works once and expires after 60 seconds by default.
+7. **Signed log.** Each decision is signed and linked to the one before it, so edited or missing entries show up when you verify the log.
 
 ### Modes
 
@@ -153,6 +155,14 @@ When an API key is set, or in `strict_airgapped` mode, a tool counts as read-onl
 - **Text the model writes itself**, such as an email body, code or an SQL query. MCPLatch refuses it because the user never said those words.
 - **Use as an MCP server** from Claude Desktop, Cursor or other MCP clients. Apps call the HTTP API instead.
 - **Local command-line (stdio) MCP servers.** They can't be connected through the API or settings.
+
+**Known limits:**
+
+- **Rewritten values are refused on purpose.** If a model rewrites "Nashville" to "Nashville, TN" or "March 4" to "2024-03-04", MCPLatch refuses it because it cannot prove the added part.
+- **User-named value replaced by a default.** If the user names a value without naming the setting and the model sends the tool's default instead, MCPLatch may not notice.
+- **Right words in the wrong field.** A value the user did say can still be placed in a different field; human approval is the safeguard there.
+- **Incomplete exclusion phrasing.** No list of exclusion phrases covers every wording—for example, "Keep PUMP-02 running" is not treated as an exclusion.
+- **Ambiguous `m` suffix without a currency sign.** `5m` without a currency sign is read as `5`, because it can mean minutes (or millicores) as well as millions.
 
 MCPLatch only protects calls that go through it. Make sure your agent can't reach the MCP servers directly, and that your app sends the user's real words as the prompt.
 

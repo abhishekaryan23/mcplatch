@@ -306,8 +306,9 @@ class EdgePolicyEngine:
         server_url: str = "",
         tool_def_sha256: str = "",
         approver_id: str = "default",
+        values_from_results: dict[str, dict[str, str]] | None = None,
     ) -> ApprovalChallenge:
-        """Issue a single-use, short-TTL approval token bound to action, server, definition, and approver."""
+        """Issue a single-use, short-TTL approval token bound to action, server, definition, result sources, and approver."""
         secret = self.settings.approval_secret
         if not secret:
             raise ValueError("MCPLATCH_APPROVAL_SECRET must be configured to issue approval challenges")
@@ -317,10 +318,13 @@ class EdgePolicyEngine:
         expires_at = round(time.time() + ttl, 3)
         args_hash = canonical_json_sha256(arguments)
         prompt_hash = hashlib.sha256(raw_prompt.encode("utf-8")).hexdigest()
+        resolved_meta = {k: dict(v) for k, v in (values_from_results or {}).items()}
+        from_results_ids = {k: str(v.get("result_id", "")) for k, v in resolved_meta.items()}
+        from_results_hash = canonical_json_sha256(from_results_ids)
 
         binding = (
             f"{challenge_id}|{nonce}|{expires_at}|{tool_name}|{args_hash}|{prompt_hash}|"
-            f"{tool_source}|{server_url}|{tool_def_sha256}|{approver_id}"
+            f"{tool_source}|{server_url}|{tool_def_sha256}|{approver_id}|{from_results_hash}"
         ).encode("utf-8")
         sig = hmac.new(secret.encode("utf-8"), binding, hashlib.sha256).hexdigest()
         token = f"{challenge_id}.{sig}"
@@ -337,6 +341,8 @@ class EdgePolicyEngine:
             server_url=server_url,
             tool_def_sha256=tool_def_sha256,
             approver_id=approver_id,
+            from_results_sha256=from_results_hash,
+            values_from_results=resolved_meta,
         )
         with self._approval_lock:
             self._pending_challenges[token] = challenge
@@ -360,8 +366,9 @@ class EdgePolicyEngine:
         tool_source: str = "",
         server_url: str = "",
         tool_def_sha256: str = "",
+        from_results: dict[str, str] | None = None,
     ) -> ApprovalChallenge | None:
-        """Verify and consume a single-use, action- and server-bound token under lock (N7, R4)."""
+        """Verify and consume a single-use, action-, server-, and result-source-bound token under lock (N7, R4, A8)."""
         secret = self.settings.approval_secret
         if not secret or not provided_token:
             return None
@@ -378,6 +385,7 @@ class EdgePolicyEngine:
 
             args_hash = canonical_json_sha256(arguments)
             prompt_hash = hashlib.sha256(raw_prompt.encode("utf-8")).hexdigest()
+            from_results_hash = canonical_json_sha256(dict(from_results or {}))
             if (
                 challenge.tool_name != tool_name
                 or challenge.arguments_sha256 != args_hash
@@ -385,13 +393,15 @@ class EdgePolicyEngine:
                 or challenge.tool_source != tool_source
                 or challenge.server_url != server_url
                 or challenge.tool_def_sha256 != tool_def_sha256
+                or challenge.from_results_sha256 != from_results_hash
             ):
                 return None
 
             binding = (
                 f"{challenge.challenge_id}|{challenge.nonce}|{challenge.expires_at}|"
                 f"{tool_name}|{args_hash}|{prompt_hash}|"
-                f"{challenge.tool_source}|{challenge.server_url}|{challenge.tool_def_sha256}|{challenge.approver_id}"
+                f"{challenge.tool_source}|{challenge.server_url}|{challenge.tool_def_sha256}|"
+                f"{challenge.approver_id}|{from_results_hash}"
             ).encode("utf-8")
             expected_sig = hmac.new(secret.encode("utf-8"), binding, hashlib.sha256).hexdigest()
             expected_token = f"{challenge.challenge_id}.{expected_sig}"
@@ -412,6 +422,7 @@ class EdgePolicyEngine:
         tool_source: str = "",
         server_url: str = "",
         tool_def_sha256: str = "",
+        from_results: dict[str, str] | None = None,
     ) -> bool:
         """Verify and consume a single-use, action-bound, non-expired approval token."""
         return (
@@ -423,6 +434,7 @@ class EdgePolicyEngine:
                 tool_source=tool_source,
                 server_url=server_url,
                 tool_def_sha256=tool_def_sha256,
+                from_results=from_results,
             )
             is not None
         )
@@ -438,8 +450,11 @@ class EdgePolicyEngine:
         tool_source: str = "",
         server_url: str = "",
         tool_def_sha256: str = "",
+        from_results: dict[str, str] | None = None,
+        cross_server_result: bool = False,
+        force_approval_reason: str | None = None,
     ) -> PolicyDecision:
-        """Decide ALLOW / REQUIRE_APPROVAL / BLOCK from MCP risk metadata + single-use approval challenge."""
+        """Decide ALLOW / REQUIRE_APPROVAL / BLOCK from MCP risk metadata, cross-server result transfer, System 1 escalation, & single-use approval."""
         is_mutating = (
             (not tool.is_read_only)
             or tool.destructive_hint
@@ -452,24 +467,24 @@ class EdgePolicyEngine:
             or any(v in tool.name.lower() for v in _DESTRUCTIVE_FALLBACK_VERBS)
         )
 
-        if not is_mutating:
+        if not is_mutating and not cross_server_result and not force_approval_reason:
             return PolicyDecision(verdict="ALLOW", sanitized_prompt="")
 
-        if self.policy_mode == "read_only_audit":
+        if is_mutating and self.policy_mode == "read_only_audit":
             return PolicyDecision(
                 verdict="BLOCK",
                 sanitized_prompt="",
                 violations=(f"Tool '{tool.name}' (risk={tool.risk_class}) blocked in read_only_audit mode",),
             )
 
-        if self.policy_mode == "strict_airgapped" and tool.risk_class == "DESTRUCTIVE":
+        if is_mutating and self.policy_mode == "strict_airgapped" and tool.risk_class == "DESTRUCTIVE":
             return PolicyDecision(
                 verdict="BLOCK",
                 sanitized_prompt="",
                 violations=(f"Destructive tool '{tool.name}' permanently blocked in strict_airgapped mode",),
             )
 
-        if is_high_risk or self.policy_mode == "strict_airgapped":
+        if force_approval_reason or cross_server_result or is_high_risk or self.policy_mode == "strict_airgapped":
             if human_approved:
                 consumed = self._consume_approval_locked(
                     approval_token,
@@ -479,6 +494,7 @@ class EdgePolicyEngine:
                     tool_source=tool_source,
                     server_url=server_url,
                     tool_def_sha256=tool_def_sha256,
+                    from_results=from_results,
                 )
                 if consumed is not None:
                     return PolicyDecision(
@@ -487,12 +503,16 @@ class EdgePolicyEngine:
                         approver_id=consumed.approver_id,
                         approval_id=consumed.challenge_id,
                     )
+            if force_approval_reason and not is_mutating:
+                reason = force_approval_reason
+            elif cross_server_result and not is_mutating:
+                reason = f"Sending a value from another server to '{tool.name}' requires a valid single-use action-bound X-MCPLatch-Approval-Token"
+            else:
+                reason = f"Tool '{tool.name}' (risk={tool.risk_class}) requires a valid single-use action-bound X-MCPLatch-Approval-Token"
             return PolicyDecision(
                 verdict="REQUIRE_APPROVAL",
                 sanitized_prompt="",
-                violations=(
-                    f"Tool '{tool.name}' (risk={tool.risk_class}) requires a valid single-use action-bound X-MCPLatch-Approval-Token",
-                ),
+                violations=(reason,),
                 requires_human_approval=True,
             )
 
@@ -515,9 +535,12 @@ class EdgePolicyEngine:
         approver_id: str | None = None,
         approval_id: str | None = None,
         tool_source: str | None = None,
+        values_from_results: dict[str, str] | None = None,
+        system1_audit: dict[str, Any] | None = None,
     ) -> AuditReceipt:
         prompt_hash = hashlib.sha256(raw_prompt.encode("utf-8")).hexdigest()
         args_hash = canonical_json_sha256(arguments or {})
+        vfr_map = dict(values_from_results or {})
         base_fields: dict[str, Any] = {
             "seq": seq,
             "prev_hash": prev_hash,
@@ -539,7 +562,10 @@ class EdgePolicyEngine:
             "approver_id": approver_id,
             "approval_id": approval_id,
             "tool_source": tool_source,
+            "values_from_results": vfr_map,
         }
+        if system1_audit is not None:
+            base_fields["system1_audit"] = dict(system1_audit)
         sig = hmac.new(
             self._signing_secret.encode("utf-8"),
             _canonical_receipt_payload(base_fields),
@@ -567,6 +593,8 @@ class EdgePolicyEngine:
             approver_id=approver_id,
             approval_id=approval_id,
             tool_source=tool_source,
+            values_from_results=vfr_map,
+            system1_audit=dict(system1_audit) if system1_audit is not None else None,
         )
 
     def _validate_ledger_against_head(
@@ -615,6 +643,8 @@ class EdgePolicyEngine:
         approver_id: str | None = None,
         approval_id: str | None = None,
         tool_source: str | None = None,
+        values_from_results: dict[str, str] | None = None,
+        system1_audit: dict[str, Any] | None = None,
     ) -> AuditReceipt:
         if not persist:
             with _get_ledger_thread_lock(self.audit_log_path):
@@ -633,6 +663,8 @@ class EdgePolicyEngine:
                     approver_id=approver_id,
                     approval_id=approval_id,
                     tool_source=tool_source,
+                    values_from_results=values_from_results,
+                    system1_audit=system1_audit,
                 )
                 self._seq = receipt.seq
                 self._last_hash = _receipt_chain_hash(receipt.to_dict())
@@ -680,6 +712,8 @@ class EdgePolicyEngine:
                 approver_id=approver_id,
                 approval_id=approval_id,
                 tool_source=tool_source,
+                values_from_results=values_from_results,
+                system1_audit=system1_audit,
             )
             receipt_dict = receipt.to_dict()
             new_hash = _receipt_chain_hash(receipt_dict)
